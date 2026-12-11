@@ -10,4 +10,3 @@ export declare function reportToCustomEndpoint(endpointUrl: string, headers: str
 export declare function reportToPrComment(octokitHelper: OctokitHelper, urls: string[], diffResults: DiffResult[]): Promise<void>;
 export declare function reportToPrBody(octokitHelper: OctokitHelper, urls: string[], diffResults: DiffResult[]): Promise<void>;
 export declare function reportToLabel(octokitHelper: OctokitHelper, diffResults: DiffResult[], labelName: string): Promise<void>;
-export declare function reportToArtifact(resultDir: string): Promise<void>;

@@ -39,12 +39,6 @@ inputs:
     description: 'Label name used with assign-label.'
     required: false
     default: 'dependencies-change'
-  upload-artifact:
-    description:
-      'If true, uploads the dependency differences as a text file to the actions
-      artifact.'
-    required: false
-    default: 'true'
   token:
     description: 'Token used by this action.'
     required: false
@@ -58,6 +52,16 @@ inputs:
   custom-endpoint-headers:
     description: 'The header used when sending to a custom endpoint.'
     required: false
+
+outputs:
+  has-diff:
+    description:
+      "'true' if there are dependency differences, otherwise 'false'."
+  result-dir:
+    description:
+      'Directory containing the full report: result.html and one text file per
+      project and configuration. The directory is empty when has-diff is false.
+      Upload it with actions/upload-artifact to keep the full report.'
 
 runs:
   using: node24

@@ -46,6 +46,8 @@ export async function run(): Promise<void> {
       tempDirs
     )
     const html = reporter.generateHtmlReport(diffResults, tempDirs.result)
+    core.setOutput('has-diff', diffResults.length > 0)
+    core.setOutput('result-dir', tempDirs.result)
 
     const octokit = github.getOctokit(inputs.token, {
       baseUrl: github.context.apiUrl
@@ -72,9 +74,6 @@ export async function run(): Promise<void> {
     if (inputs.assignLabel) {
       await reporter.reportToLabel(octokitHelper, diffResults, inputs.labelName)
     }
-    if (diffResults.length !== 0 && inputs.uploadArtifact) {
-      await reporter.reportToArtifact(tempDirs.result)
-    }
   } catch (error) {
     // Fail the workflow run if an error occurs
     if (error instanceof Error) {
@@ -92,7 +91,6 @@ function getInputs(): Inputs {
     updatePrBody: core.getBooleanInput('update-pr-body'),
     assignLabel: core.getBooleanInput('assign-label'),
     labelName: core.getInput('label-name'),
-    uploadArtifact: core.getBooleanInput('upload-artifact'),
     customEndpointUrl: core.getInput('custom-endpoint-url'),
     customEndpointHeaders: core.getMultilineInput('custom-endpoint-headers')
   }

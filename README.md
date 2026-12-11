@@ -15,24 +15,27 @@
   - Since GitHub Checks have a character limit of 65,535, multiple GitHub Checks
     will be created if there are many differences.
   - If the limit is exceeded for a single project, the output will be truncated.
-    In such cases, the full differences can be viewed by downloading the actions
-    artifact.
+    The full differences are always written to the `result-dir` output, which
+    you can upload as an artifact (see
+    [Upload the full report](#upload-the-full-report-optional)).
 - When there are dependency differences, the following feedback is provided (can
   be disabled via settings):
   - Posts the GitHub Checks URL as a PR comment.
   - Adds a PR label.
-  - Uploads the dependency differences as a text file to the actions artifact.
 - Supports Gradle multi-project setups.
 
 ## Getting Start
 
 ### Requirements
 
+- v3 no longer uploads an actions artifact by itself, and the `upload-artifact`
+  input has been removed. If you relied on it, add an `actions/upload-artifact`
+  step as shown in [Upload the full report](#upload-the-full-report-optional).
 - v2 (and later) runs on the Node 24 runtime, which requires
   [GitHub Actions Runner v2.327.1 or later](https://github.com/actions/runner/releases/tag/v2.327.1).
   GitHub-hosted runners already satisfy this. If you use self-hosted runners or
   GitHub Enterprise Server, make sure your runner is up to date before
-  upgrading, since the floating `v2` tag picks up new releases automatically.
+  upgrading, since floating major tags pick up new releases automatically.
 - The floating `v1` tag will also move to the Node 24 runtime in a future
   release. If your runner cannot be updated (e.g. older GitHub Enterprise
   Server), pin to a release that still runs on Node 20 — currently `v1.1.3` — or
@@ -68,8 +71,28 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: be-hase/gradle-dependency-diff-action@v2
+      - uses: be-hase/gradle-dependency-diff-action@v3
 ```
+
+### Upload the full report (optional)
+
+The action writes the full report (`result.html` and one text file per project
+and configuration) to the directory given by the `result-dir` output. To keep
+it, upload it with
+[actions/upload-artifact](https://github.com/actions/upload-artifact):
+
+```yaml
+- id: dependency-diff
+  uses: be-hase/gradle-dependency-diff-action@v3
+- if: steps.dependency-diff.outputs.has-diff == 'true'
+  uses: actions/upload-artifact@v7
+  with:
+    name: gradle-dependency-diff-action-result
+    path: ${{ steps.dependency-diff.outputs.result-dir }}
+```
+
+On GitHub Enterprise Server, use the `upload-artifact` version that your server
+supports (`actions/upload-artifact@v4` and later are not supported on GHES).
 
 ## Report Samples
 
@@ -81,7 +104,7 @@ The appearance of the Checks:
 
 ![screenshot2](docs/screenshot2.png)
 
-The HTML report generated in the actions artifact:
+The HTML report (`result.html` in `result-dir`):
 
 ![screenshot3](docs/screenshot3.png)
 
@@ -95,8 +118,14 @@ The HTML report generated in the actions artifact:
 | `update-pr-body`  | If true, updates the PR body when there are dependency differences.                      | false               |
 | `assign-label`    | If true, adds a PR label when there are dependency differences.                          | true                |
 | `label-name`      | Label name used with assign-label.                                                       | dependencies-change |
-| `upload-artifact` | If true, uploads the dependency differences as a text file to the actions artifact.      | true                |
 | `token`           | Token used by this action.                                                               | ${{ github.token }} |
+
+### Outputs
+
+| Name         | Description                                                                                           |
+| ------------ | ----------------------------------------------------------------------------------------------------- |
+| `has-diff`   | `'true'` if there are dependency differences, otherwise `'false'`.                                    |
+| `result-dir` | Directory containing the full report (`result.html` and one text file per project and configuration). |
 
 ## FAQ
 
