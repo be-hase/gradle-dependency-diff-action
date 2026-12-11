@@ -18,6 +18,11 @@ updates:
       - dependency-name: '@types/node'
         update-types:
           - 'version-update:semver-major'
+      # TypeScript 7 (native compiler) is not yet supported by ts-jest and
+      # @rollup/plugin-typescript, which rely on the JS compiler API.
+      - dependency-name: typescript
+        update-types:
+          - 'version-update:semver-major'
     groups:
       npm-development:
         dependency-type: development
