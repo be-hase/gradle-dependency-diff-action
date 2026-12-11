@@ -2701,11 +2701,77 @@ function requireRequest$1 () {
 	    }
 	  }
 
-	  onUpgrade (statusCode, headers, socket) {
+	  /**
+	   * @param {number|null} statusCode
+	   * @param {Buffer[]|null} headers
+	   * @param {import('node:stream').Duplex} socket
+	   * @param {string} [statusText]
+	   */
+	  onUpgrade (statusCode, headers, socket, statusText = '') {
+	    this.onFinally();
+
 	    assert(!this.aborted);
 	    assert(!this.completed);
 
-	    return this[kHandler].onUpgrade(statusCode, headers, socket)
+	    if (statusCode !== null) {
+	      this.#publishUpgradeHeaders(statusCode, headers, statusText);
+	    }
+
+	    const result = this[kHandler].onUpgrade(statusCode, headers, socket);
+
+	    if (!this.aborted) {
+	      this.completed = true;
+	      if (statusCode !== null) {
+	        this.#publishUpgradeTrailers();
+	      }
+	    }
+
+	    return result
+	  }
+
+	  /**
+	   * @param {number} statusCode
+	   * @param {import('node:http2').IncomingHttpHeaders} headers
+	   * @param {(headers: import('node:http2').IncomingHttpHeaders) => Buffer[]} parseHeaders
+	   * @param {string} [statusText]
+	   */
+	  onUpgradeResponse (statusCode, headers, parseHeaders, statusText = '') {
+	    assert(!this.aborted);
+	    assert(this.completed);
+
+	    if (channels.headers.hasSubscribers) {
+	      this.#publishUpgradeHeaders(statusCode, parseHeaders(headers), statusText);
+	    }
+	    this.#publishUpgradeTrailers();
+	  }
+
+	  /**
+	   * @param {Error} error
+	   */
+	  onUpgradeError (error) {
+	    assert(!this.aborted);
+	    assert(this.completed);
+
+	    if (channels.error.hasSubscribers) {
+	      channels.error.publish({ request: this, error });
+	    }
+	  }
+
+	  /**
+	   * @param {number} statusCode
+	   * @param {Buffer[]} headers
+	   * @param {string} statusText
+	   */
+	  #publishUpgradeHeaders (statusCode, headers, statusText) {
+	    if (channels.headers.hasSubscribers) {
+	      channels.headers.publish({ request: this, response: { statusCode, headers, statusText } });
+	    }
+	  }
+
+	  #publishUpgradeTrailers () {
+	    if (channels.trailers.hasSubscribers) {
+	      channels.trailers.publish({ request: this, trailers: [] });
+	    }
 	  }
 
 	  onComplete (trailers) {
@@ -2935,6 +3001,7 @@ function requireDispatcherBase () {
 	if (hasRequiredDispatcherBase) return dispatcherBase;
 	hasRequiredDispatcherBase = 1;
 
+	const buffer = __require$d();
 	const Dispatcher = requireDispatcher();
 	const {
 	  ClientDestroyedError,
@@ -2947,6 +3014,7 @@ function requireDispatcherBase () {
 	const kOnClosed = Symbol('onClosed');
 	const kInterceptedDispatch = Symbol('Intercepted Dispatch');
 	const kWebSocketOptions = Symbol('webSocketOptions');
+	const kEventSourceOptions = Symbol('eventSourceOptions');
 
 	class DispatcherBase extends Dispatcher {
 	  constructor (opts) {
@@ -2957,12 +3025,19 @@ function requireDispatcherBase () {
 	    this[kClosed] = false;
 	    this[kOnClosed] = [];
 	    this[kWebSocketOptions] = opts?.webSocket ?? {};
+	    this[kEventSourceOptions] = opts?.eventSource ?? {};
 	  }
 
 	  get webSocketOptions () {
 	    return {
 	      maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
 	      maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+	    }
+	  }
+
+	  get eventSourceOptions () {
+	    return {
+	      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
 	    }
 	  }
 
@@ -9174,9 +9249,31 @@ function requireClientH1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -9303,7 +9400,7 @@ function requireClientH1 () {
 	  }
 
 	  onUpgrade (head) {
-	    const { upgrade, client, socket, headers, statusCode } = this;
+	    const { upgrade, client, socket, headers, statusCode, statusText } = this;
 
 	    assert(upgrade);
 	    assert(client[kSocket] === socket);
@@ -9338,9 +9435,10 @@ function requireClientH1 () {
 	    client.emit('disconnect', client[kUrl], [client], new InformationalError('upgrade'));
 
 	    try {
-	      request.onUpgrade(statusCode, headers, socket);
-	    } catch (err) {
-	      util.destroy(socket, err);
+	      request.onUpgrade(statusCode, headers, socket, statusText);
+	    } catch (error) {
+	      util.errorRequest(client, request, error);
+	      util.destroy(socket, error);
 	    }
 
 	    client[kResume]();
@@ -9597,8 +9695,6 @@ function requireClientH1 () {
 	  socket[kParser] = new Parser(client, socket, llhttpInstance);
 
 	  addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    const parser = this[kParser];
 
 	    // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -9747,7 +9843,7 @@ function requireClientH1 () {
 
 	function clearIdleSocketValidation (socket) {
 	  if (socket[kIdleSocketValidationTimeout]) {
-	    clearTimeout(socket[kIdleSocketValidationTimeout]);
+	    clearImmediate(socket[kIdleSocketValidationTimeout]);
 	    socket[kIdleSocketValidationTimeout] = null;
 	  }
 
@@ -9756,15 +9852,23 @@ function requireClientH1 () {
 
 	function scheduleIdleSocketValidation (client, socket) {
 	  socket[kIdleSocketValidation] = 1;
-	  socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+	  // Yield to the check phase (after poll) so unsolicited bytes / FIN / RST
+	  // already pending on this idle keep-alive socket are processed before the
+	  // next request is written (GHSA-35p6-xmwp-9g52).
+	  //
+	  // setTimeout(0) pays Node's ~1ms timer floor on every sequential reuse
+	  // (#5493). setImmediate avoids that, but an *unref'd* Immediate lets poll
+	  // block for ~500ms when the event loop is otherwise idle (#5600 / #5606).
+	  // A ref'd Immediate both keeps the pending request alive and makes poll
+	  // return immediately — the hybrid those issues asked for.
+	  socket[kIdleSocketValidationTimeout] = setImmediate(() => {
 	    socket[kIdleSocketValidationTimeout] = null;
 	    socket[kIdleSocketValidation] = 2;
 
 	    if (client[kSocket] === socket && !socket.destroyed) {
 	      client[kResume]();
 	    }
-	  }, 0);
-	  socket[kIdleSocketValidationTimeout].unref?.();
+	  });
 	}
 
 	/**
@@ -9913,12 +10017,22 @@ function requireClientH1 () {
 	  const socket = client[kSocket];
 	  clearIdleSocketValidation(socket);
 
-	  const abort = (err) => {
-	    if (request.aborted || request.completed) {
+	  /**
+	   * @param {Error} [error]
+	   */
+	  const abort = (error) => {
+	    if (request.aborted) {
 	      return
 	    }
 
-	    util.errorRequest(client, request, err || new RequestAbortedError());
+	    if (request.completed) {
+	      if (request.upgrade || request.method === 'CONNECT') {
+	        util.destroy(socket, new InformationalError('aborted'));
+	      }
+	      return
+	    }
+
+	    util.errorRequest(client, request, error || new RequestAbortedError());
 
 	    util.destroy(body);
 	    util.destroy(socket, new InformationalError('aborted'));
@@ -10376,6 +10490,7 @@ function requireClientH2 () {
 	hasRequiredClientH2 = 1;
 
 	const assert = __require$h();
+	const { errorMonitor } = __require$a();
 	const { pipeline } = __require$e();
 	const util = requireUtil$7();
 	const {
@@ -10452,6 +10567,15 @@ function requireClientH2 () {
 	  return result
 	}
 
+	/**
+	 * @param {import('node:http2').IncomingHttpHeaders} headers
+	 * @returns {Buffer[]}
+	 */
+	function parseH2ResponseHeaders (headers) {
+	  const { [HTTP2_HEADER_STATUS]: _statusCode, ...realHeaders } = headers;
+	  return parseH2Headers(realHeaders)
+	}
+
 	async function connectH2 (client, socket) {
 	  client[kSocket] = socket;
 
@@ -10501,8 +10625,6 @@ function requireClientH2 () {
 	  socket[kHTTP2Session] = session;
 
 	  util.addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    this[kError] = err;
 
 	    this[kClient][kOnError](err);
@@ -10576,8 +10698,6 @@ function requireClientH2 () {
 	}
 
 	function onHttp2SessionError (err) {
-	  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	  this[kSocket][kError] = err;
 	  this[kClient][kOnError](err);
 	}
@@ -10672,22 +10792,32 @@ function requireClientH2 () {
 	  headers[HTTP2_HEADER_AUTHORITY] = host || `${hostname}${port ? `:${port}` : ''}`;
 	  headers[HTTP2_HEADER_METHOD] = method;
 
-	  const abort = (err) => {
-	    if (request.aborted || request.completed) {
+	  /**
+	   * @param {Error} [error]
+	   */
+	  const abort = (error) => {
+	    if (request.aborted) {
 	      return
 	    }
 
-	    err = err || new RequestAbortedError();
+	    if (request.completed) {
+	      if (method === 'CONNECT' && stream != null) {
+	        util.destroy(stream, error || new RequestAbortedError());
+	      }
+	      return
+	    }
 
-	    util.errorRequest(client, request, err);
+	    error = error || new RequestAbortedError();
+
+	    util.errorRequest(client, request, error);
 
 	    if (stream != null) {
-	      util.destroy(stream, err);
+	      util.destroy(stream, error);
 	    }
 
 	    // We do not destroy the socket as we can continue using the session
 	    // the stream get's destroyed and the session remains to create new streams
-	    util.destroy(body, err);
+	    util.destroy(body, error);
 	    client[kQueue][client[kRunningIdx]++] = null;
 	    client[kResume]();
 	  };
@@ -10706,25 +10836,57 @@ function requireClientH2 () {
 
 	  if (method === 'CONNECT') {
 	    session.ref();
-	    // We are already connected, streams are pending, first request
-	    // will create a new stream. We trigger a request to create the stream and wait until
-	    // `ready` event is triggered
 	    // We disabled endStream to allow the user to write to the stream
 	    stream = session.request(headers, { endStream: false, signal });
+	    let upgradeResponseFinished = false;
 
-	    if (stream.id && !stream.pending) {
-	      request.onUpgrade(null, null, stream);
-	      ++session[kOpenStreams];
-	      client[kQueue][client[kRunningIdx]++] = null;
-	    } else {
-	      stream.once('ready', () => {
+	    /**
+	     * @param {import('node:http2').IncomingHttpHeaders} headers
+	     */
+	    const onResponse = (headers) => {
+	      upgradeResponseFinished = true;
+	      stream.off(errorMonitor, onUpgradeError);
+	      request.onUpgradeResponse(Number(headers[HTTP2_HEADER_STATUS]), headers, parseH2ResponseHeaders);
+	    };
+
+	    /**
+	     * @param {Error} error
+	     */
+	    const onUpgradeError = (error) => {
+	      upgradeResponseFinished = true;
+	      stream.off('response', onResponse);
+	      request.onUpgradeError(error);
+	    };
+
+	    const onReady = () => {
+	      try {
 	        request.onUpgrade(null, null, stream);
-	        ++session[kOpenStreams];
-	        client[kQueue][client[kRunningIdx]++] = null;
-	      });
-	    }
+	      } catch (error) {
+	        stream.off('response', onResponse);
+	        abort(error);
+	        return
+	      }
+
+	      if (request.aborted) {
+	        return
+	      }
+
+	      stream.off('error', abort);
+	      stream.once(errorMonitor, onUpgradeError);
+	      client[kQueue][client[kRunningIdx]++] = null;
+	    };
+
+	    stream.once('response', onResponse);
+	    stream.once('error', abort);
+	    ++session[kOpenStreams];
+	    onReady();
 
 	    stream.once('close', () => {
+	      if (!upgradeResponseFinished && request.completed) {
+	        stream.off('response', onResponse);
+	        stream.off(errorMonitor, onUpgradeError);
+	        request.onUpgradeError(new InformationalError(`HTTP/2: "stream error" received - code ${stream.rstCode}`));
+	      }
 	      session[kOpenStreams] -= 1;
 	      if (session[kOpenStreams] === 0) session.unref();
 	    });
@@ -11243,8 +11405,17 @@ function requireRedirectHandler () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -11483,9 +11654,10 @@ function requireClient () {
 	    // h2
 	    maxConcurrentStreams,
 	    allowH2,
-	    webSocket
+	    webSocket,
+	    eventSource
 	  } = {}) {
-	    super({ webSocket });
+	    super({ webSocket, eventSource });
 
 	    if (keepAlive !== undefined) {
 	      throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -12730,7 +12902,7 @@ function requireAgent () {
 	}
 
 	class Agent extends DispatcherBase {
-	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
 	    if (typeof factory !== 'function') {
 	      throw new InvalidArgumentError('factory must be a function.')
 	    }
@@ -12749,11 +12921,15 @@ function requireAgent () {
 	      connect = { ...connect };
 	    }
 
+	    if (tls && typeof tls !== 'function') {
+	      tls = { ...tls };
+	    }
+
 	    this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
 	      ? options.interceptors.Agent
 	      : [createRedirectInterceptor({ maxRedirections })];
 
-	    this[kOptions] = { ...util.deepClone(options), connect };
+	    this[kOptions] = { ...util.deepClone(options), connect, tls };
 	    this[kOptions].interceptors = options.interceptors
 	      ? { ...options.interceptors }
 	      : undefined;
@@ -12961,7 +13137,10 @@ function requireProxyAgent () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -13159,18 +13338,36 @@ function requireEnvHttpProxyAgent () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -13387,6 +13584,7 @@ function requireRetryHandler () {
 	    this.end = null;
 	    this.etag = null;
 	    this.resume = null;
+	    this.headersSent = false;
 
 	    // Handle possible onConnect duplication
 	    this.handler.onConnect(reason => {
@@ -13397,6 +13595,20 @@ function requireRetryHandler () {
 	        this.reason = reason;
 	      }
 	    });
+	  }
+
+	  checkpointResponseEnd (headers, resume) {
+	    if (this.end == null && this.opts.method !== 'HEAD') {
+	      const contentLength = headers['content-length'];
+	      this.end = contentLength != null ? Number(contentLength) - 1 : null;
+
+	      assert(
+	        this.end == null || Number.isFinite(this.end),
+	        'invalid content-length'
+	      );
+	    }
+
+	    this.resume = this.end != null ? resume : null;
 	  }
 
 	  onRequestSent () {
@@ -13487,7 +13699,12 @@ function requireRetryHandler () {
 	    this.retryCount += 1;
 
 	    if (statusCode >= 300) {
-	      if (this.retryOpts.statusCodes.includes(statusCode) === false) {
+	      // Only expose a response if no earlier attempt has reached the caller.
+	      // Otherwise abort this attempt so the error settles the existing body
+	      // instead of replacing it with a new response.
+	      if (!this.headersSent && this.retryOpts.statusCodes.includes(statusCode) === false) {
+	        this.headersSent = true;
+	        this.checkpointResponseEnd(headers, resume);
 	        return this.handler.onHeaders(
 	          statusCode,
 	          rawHeaders,
@@ -13556,8 +13773,15 @@ function requireRetryHandler () {
 
 	      const { start, size, end = size - 1 } = contentRange;
 
-	      assert(this.start === start, 'content-range mismatch');
-	      assert(this.end == null || this.end === end, 'content-range mismatch');
+	      if (this.start !== start || (this.end != null && this.end !== end)) {
+	        this.abort(
+	          new RequestRetryError('Content-Range mismatch', statusCode, {
+	            headers,
+	            data: { count: this.retryCount }
+	          })
+	        );
+	        return false
+	      }
 
 	      this.resume = resume;
 	      return true
@@ -13569,6 +13793,7 @@ function requireRetryHandler () {
 	        const range = parseRangeHeader(headers['content-range']);
 
 	        if (range == null) {
+	          this.headersSent = true;
 	          return this.handler.onHeaders(
 	            statusCode,
 	            rawHeaders,
@@ -13607,6 +13832,7 @@ function requireRetryHandler () {
 	      );
 
 	      this.resume = resume;
+	      this.headersSent = true;
 	      this.etag = headers.etag != null ? headers.etag : null;
 
 	      // Weak etags are not useful for comparison nor cache
@@ -13646,7 +13872,7 @@ function requireRetryHandler () {
 	  }
 
 	  onError (err) {
-	    if (this.aborted || isDisturbed(this.opts.body)) {
+	    if (this.aborted || isDisturbed(this.opts.body) || (this.headersSent && this.resume == null)) {
 	      return this.handler.onError(err)
 	    }
 
@@ -14599,6 +14825,9 @@ function requireApiStream () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -14677,12 +14906,16 @@ function requireApiStream () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -14726,7 +14959,7 @@ function requireApiStream () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -16333,6 +16566,9 @@ function requireGlobal () {
 	const { InvalidArgumentError } = requireErrors();
 	const Agent = requireAgent();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -16341,16 +16577,27 @@ function requireGlobal () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$1 = {
@@ -21279,8 +21526,10 @@ function requireFetch () {
 	  // 19. Run these steps in parallel:
 
 	  //    1. Run these steps, but abort when fetchParams is canceled:
-	  fetchParams.controller.onAborted = onAborted;
-	  fetchParams.controller.on('terminated', onAborted);
+	  if (!fetchParams.controller.resume) {
+	    fetchParams.controller.on('terminated', onAborted);
+	  }
+
 	  fetchParams.controller.resume = async () => {
 	    // 1. While true
 	    while (true) {
@@ -21449,8 +21698,6 @@ function requireFetch () {
 	          }
 	          location = headersList.get('location', true);
 
-	          this.body = new Readable({ read: resume });
-
 	          const decoders = [];
 
 	          const willFollow = location && request.redirect === 'follow' &&
@@ -21468,7 +21715,7 @@ function requireFetch () {
 	            // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
 	            const maxContentEncodings = 5;
 	            if (codings.length > maxContentEncodings) {
-	              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
+	              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
 	              return true
 	            }
 
@@ -21500,6 +21747,8 @@ function requireFetch () {
 	              }
 	            }
 	          }
+
+	          this.body = new Readable({ read: resume });
 
 	          const onError = this.onError.bind(this);
 
@@ -21545,10 +21794,6 @@ function requireFetch () {
 	        onComplete () {
 	          if (this.abort) {
 	            fetchParams.controller.off('terminated', this.abort);
-	          }
-
-	          if (fetchParams.controller.onAborted) {
-	            fetchParams.controller.off('terminated', fetchParams.controller.onAborted);
 	          }
 
 	          fetchParams.controller.ended = true;
@@ -25178,7 +25423,7 @@ function requireUtil$1 () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols();
 	const { states, opcodes } = requireConstants();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents();
 	const { isUtf8 } = __require$d();
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl();
 
@@ -25378,11 +25623,26 @@ function requireUtil$1 () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -25618,7 +25878,7 @@ function requireConnection () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
 	const { channels } = requireDiagnostics();
 	const { CloseEvent } = requireEvents();
 	const { makeRequest } = requireRequest();
@@ -25717,7 +25977,10 @@ function requireConnection () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -25802,7 +26065,7 @@ function requireConnection () {
 	        // is specified, the server needs to include the same field and one of
 	        // the selected subprotocol values in its response for the connection to
 	        // be established.
-	        if (!requestProtocols.includes(secProtocol)) {
+	        if (requestProtocols === null || !requestProtocols.includes(secProtocol)) {
 	          failWebsocketConnection(ws, 'Protocol was not set in the opening handshake.');
 	          return
 	        }
@@ -26049,7 +26312,12 @@ function requirePermessageDeflate () {
 
 	        if (this.#maxPayloadSize > 0 && this.#inflate[kLength] > this.#maxPayloadSize) {
 	          callback(new MessageSizeExceededError());
+	          // The inflater may still hold buffered input that can emit a late
+	          // zlib error. Remove the data listener, then deterministically stop
+	          // the stream so a subsequent 'error' cannot fire without a listener
+	          // (which would terminate the process as an unhandled error event).
 	          this.#inflate.removeAllListeners();
+	          this.#inflate.destroy();
 	          this.#inflate = null;
 	          return
 	        }
@@ -26343,6 +26611,20 @@ function requireReceiver () {
 	        if (isControlFrame(this.#info.opcode)) {
 	          this.#loop = this.parseControlFrame(body);
 	          this.#state = parserStates.INFO;
+
+	          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+	          // stop parsing and resume on drain so a PING flood cannot grow the
+	          // outbound queue without bound.
+	          const socket = this.ws[kResponse].socket;
+	          if (this.#loop && socket.writableNeedDrain) {
+	            this.#loop = false;
+	            socket.once('drain', () => {
+	              if (this.destroyed) return
+	              this.#loop = true;
+	              this.run(callback);
+	            });
+	            return
+	          }
 	        } else {
 	          if (!this.#info.compressed) {
 	            if (!this.writeFragments(body)) {
@@ -27374,6 +27656,7 @@ var hasRequiredEventsourceStream;
 function requireEventsourceStream () {
 	if (hasRequiredEventsourceStream) return eventsourceStream;
 	hasRequiredEventsourceStream = 1;
+	const buffer = __require$d();
 	const { Transform } = __require$e();
 	const { isASCIINumber, isValidLastEventId } = requireUtil();
 
@@ -27397,6 +27680,63 @@ function requireEventsourceStream () {
 	 * @type {32} SPACE
 	 */
 	const SPACE = 0x20;
+
+	const defaultMaxEventSize = buffer.kStringMaxLength;
+
+	const DATA = Buffer.from('data');
+	const EVENT = Buffer.from('event');
+	const ID = Buffer.from('id');
+	const RETRY = Buffer.from('retry');
+
+	// Each data field creates a string node, and each unconsumed input chunk keeps
+	// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+	const minParserItems = 1024;
+	const maxParserItems = 131072;
+	const bytesPerParserItem = 128;
+
+	function isASCIINumberBytes (buffer, start) {
+	  if (start >= buffer.length) {
+	    return false
+	  }
+
+	  for (let i = start; i < buffer.length; i++) {
+	    if (buffer[i] < 0x30 || buffer[i] > 0x39) {
+	      return false
+	    }
+	  }
+
+	  return true
+	}
+
+	function isValidLastEventIdBytes (buffer, start) {
+	  for (let i = start; i < buffer.length; i++) {
+	    if (buffer[i] === 0x00) {
+	      return false
+	    }
+	  }
+
+	  return true
+	}
+
+	function isFieldName (line, length, field) {
+	  if (length !== field.length) {
+	    return false
+	  }
+
+	  for (let i = 0; i < length; i++) {
+	    if (line[i] !== field[i]) {
+	      return false
+	    }
+	  }
+
+	  return true
+	}
+
+	function createMaxEventSizeExceededError () {
+	  const error = new Error('EventSource message size exceeded');
+	  error.aborted = false;
+	  return error
+	}
 
 	/**
 	 * @typedef {object} EventSourceStreamEvent
@@ -27438,11 +27778,21 @@ function requireEventsourceStream () {
 	  eventEndCheck = false
 
 	  /**
-	   * @type {Buffer}
+	   * @type {Buffer[]}
 	   */
-	  buffer = null
+	  chunks = []
 
+	  chunkIndex = 0
 	  pos = 0
+	  lineChunkIndex = 0
+	  linePos = 0
+	  lineLength = 0
+	  eventSize = 0
+	  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+	  dataLineCount = 0
+	  maxEventSize
+	  maxDataLines
+	  maxBufferedChunks
 
 	  event = {
 	    data: undefined,
@@ -27453,6 +27803,7 @@ function requireEventsourceStream () {
 
 	  /**
 	   * @param {object} options
+	   * @param {number} [options.maxEventSize]
 	   * @param {eventSourceSettings} options.eventSourceSettings
 	   * @param {Function} [options.push]
 	   */
@@ -27464,6 +27815,12 @@ function requireEventsourceStream () {
 	    super(options);
 
 	    this.state = options.eventSourceSettings || {};
+	    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize;
+	    const parserItemLimit = this.maxEventSize > 0
+	      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+	      : 0;
+	    this.maxDataLines = parserItemLimit;
+	    this.maxBufferedChunks = parserItemLimit;
 	    if (options.push) {
 	      this.push = options.push;
 	    }
@@ -27481,92 +27838,28 @@ function requireEventsourceStream () {
 	      return
 	    }
 
-	    // Cache the chunk in the buffer, as the data might not be complete while
-	    // processing it
-	    // TODO: Investigate if there is a more performant way to handle
-	    // incoming chunks
-	    // see: https://github.com/nodejs/undici/issues/2630
-	    if (this.buffer) {
-	      this.buffer = Buffer.concat([this.buffer, chunk]);
-	    } else {
-	      this.buffer = chunk;
+	    // A leading line ending can immediately release the currently buffered
+	    // line, even when it uses the final allowed chunk slot.
+	    if (this.maxEventSize > 0 &&
+	        this.chunks.length >= this.maxBufferedChunks &&
+	        chunk[0] !== LF && chunk[0] !== CR) {
+	      callback(createMaxEventSizeExceededError());
+	      return
 	    }
+	    this.chunks.push(chunk);
 
 	    // Strip leading byte-order-mark if we opened the stream and started
 	    // the processing of the incoming data
 	    if (this.checkBOM) {
-	      switch (this.buffer.length) {
-	        case 1:
-	          // Check if the first byte is the same as the first byte of the BOM
-	          if (this.buffer[0] === BOM[0]) {
-	            // If it is, we need to wait for more data
-	            callback();
-	            return
-	          }
-	          // Set the checkBOM flag to false as we don't need to check for the
-	          // BOM anymore
-	          this.checkBOM = false;
-
-	          // The buffer only contains one byte so we need to wait for more data
-	          callback();
-	          return
-	        case 2:
-	          // Check if the first two bytes are the same as the first two bytes
-	          // of the BOM
-	          if (
-	            this.buffer[0] === BOM[0] &&
-	            this.buffer[1] === BOM[1]
-	          ) {
-	            // If it is, we need to wait for more data, because the third byte
-	            // is needed to determine if it is the BOM or not
-	            callback();
-	            return
-	          }
-
-	          // Set the checkBOM flag to false as we don't need to check for the
-	          // BOM anymore
-	          this.checkBOM = false;
-	          break
-	        case 3:
-	          // Check if the first three bytes are the same as the first three
-	          // bytes of the BOM
-	          if (
-	            this.buffer[0] === BOM[0] &&
-	            this.buffer[1] === BOM[1] &&
-	            this.buffer[2] === BOM[2]
-	          ) {
-	            // If it is, we can drop the buffered data, as it is only the BOM
-	            this.buffer = Buffer.alloc(0);
-	            // Set the checkBOM flag to false as we don't need to check for the
-	            // BOM anymore
-	            this.checkBOM = false;
-
-	            // Await more data
-	            callback();
-	            return
-	          }
-	          // If it is not the BOM, we can start processing the data
-	          this.checkBOM = false;
-	          break
-	        default:
-	          // The buffer is longer than 3 bytes, so we can drop the BOM if it is
-	          // present
-	          if (
-	            this.buffer[0] === BOM[0] &&
-	            this.buffer[1] === BOM[1] &&
-	            this.buffer[2] === BOM[2]
-	          ) {
-	            // Remove the BOM from the buffer
-	            this.buffer = this.buffer.subarray(3);
-	          }
-
-	          // Set the checkBOM flag to false as we don't need to check for the
-	          this.checkBOM = false;
-	          break
+	      if (this.handleBOM()) {
+	        callback();
+	        return
 	      }
 	    }
 
-	    while (this.pos < this.buffer.length) {
+	    while (this.hasCurrentByte()) {
+	      const byte = this.currentByte();
+
 	      // If the previous line ended with an end-of-line, we need to check
 	      // if the next character is also an end-of-line.
 	      if (this.eventEndCheck) {
@@ -27579,10 +27872,9 @@ function requireEventsourceStream () {
 	        if (this.crlfCheck) {
 	          // If the current character is a line feed, we can remove it
 	          // from the buffer and reset the crlfCheck flag
-	          if (this.buffer[this.pos] === LF) {
-	            this.buffer = this.buffer.subarray(this.pos + 1);
-	            this.pos = 0;
+	          if (byte === LF) {
 	            this.crlfCheck = false;
+	            this.consumeCurrentByte();
 
 	            // It is possible that the line feed is not the end of the
 	            // event. We need to check if the next character is an
@@ -27598,19 +27890,17 @@ function requireEventsourceStream () {
 	          this.crlfCheck = false;
 	        }
 
-	        if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+	        if (byte === LF || byte === CR) {
 	          // If the current character is a carriage return, we need to
 	          // set the crlfCheck flag to true, as we need to check if the
 	          // next character is a line feed so we can remove it from the
 	          // buffer
-	          if (this.buffer[this.pos] === CR) {
+	          if (byte === CR) {
 	            this.crlfCheck = true;
 	          }
 
-	          this.buffer = this.buffer.subarray(this.pos + 1);
-	          this.pos = 0;
-	          if (
-	            this.event.data !== undefined || this.event.event || this.event.id || this.event.retry) {
+	          this.consumeCurrentByte();
+	          if (this.hasPendingEvent()) {
 	            this.processEvent(this.event);
 	          }
 	          this.clearEvent();
@@ -27624,22 +27914,23 @@ function requireEventsourceStream () {
 
 	      // If the current character is an end-of-line, we can process the
 	      // line
-	      if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+	      if (byte === LF || byte === CR) {
 	        // If the current character is a carriage return, we need to
 	        // set the crlfCheck flag to true, as we need to check if the
 	        // next character is a line feed
-	        if (this.buffer[this.pos] === CR) {
+	        if (byte === CR) {
 	          this.crlfCheck = true;
 	        }
 
 	        // In any case, we can process the line as we reached an
 	        // end-of-line character
-	        this.parseLine(this.buffer.subarray(0, this.pos), this.event);
-
-	        // Remove the processed line from the buffer
-	        this.buffer = this.buffer.subarray(this.pos + 1);
-	        // Reset the position as we removed the processed line from the buffer
-	        this.pos = 0;
+	        try {
+	          this.parseLine(this.readLine(), this.event);
+	        } catch (error) {
+	          callback(error);
+	          return
+	        }
+	        this.consumeCurrentByte();
 	        // A line was processed and this could be the end of the event. We need
 	        // to check if the next line is empty to determine if the event is
 	        // finished.
@@ -27647,15 +27938,28 @@ function requireEventsourceStream () {
 	        continue
 	      }
 
-	      this.pos++;
+	      // readLine() is only called after CR or LF. Reject an unfinished line
+	      // before it can retain an unbounded number of decoded chunks. The seven
+	      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+	      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+	        callback(createMaxEventSizeExceededError());
+	        return
+	      }
+	      this.advanceCursor();
 	    }
 
 	    callback();
 	  }
 
+	  _destroy (error, callback) {
+	    this.chunks.length = 0;
+	    this.clearEvent();
+	    super._destroy(error, callback);
+	  }
+
 	  /**
 	   * @param {Buffer} line
-	   * @param {EventStreamEvent} event
+	   * @param {EventSourceStreamEvent} event
 	   */
 	  parseLine (line, event) {
 	    // If the line is empty (a blank line)
@@ -27672,65 +27976,72 @@ function requireEventsourceStream () {
 	      return
 	    }
 
-	    let field = '';
-	    let value = '';
+	    let fieldLength = line.length;
+	    let valueStart = line.length;
 
 	    // If the line contains a U+003A COLON character (:)
 	    if (colonPosition !== -1) {
-	      // Collect the characters on the line before the first U+003A COLON
-	      // character (:), and let field be that string.
-	      // TODO: Investigate if there is a more performant way to extract the
-	      // field
-	      // see: https://github.com/nodejs/undici/issues/2630
-	      field = line.subarray(0, colonPosition).toString('utf8');
+	      fieldLength = colonPosition;
 
 	      // Collect the characters on the line after the first U+003A COLON
 	      // character (:), and let value be that string.
 	      // If value starts with a U+0020 SPACE character, remove it from value.
-	      let valueStart = colonPosition + 1;
+	      valueStart = colonPosition + 1;
 	      if (line[valueStart] === SPACE) {
 	        ++valueStart;
 	      }
-	      // TODO: Investigate if there is a more performant way to extract the
-	      // value
-	      // see: https://github.com/nodejs/undici/issues/2630
-	      value = line.subarray(valueStart).toString('utf8');
-
-	      // Otherwise, the string is not empty but does not contain a U+003A COLON
-	      // character (:)
-	    } else {
-	      // Process the field using the steps described below, using the whole
-	      // line as the field name, and the empty string as the field value.
-	      field = line.toString('utf8');
-	      value = '';
 	    }
 
-	    // Modify the event with the field name and value. The value is also
-	    // decoded as UTF-8
-	    switch (field) {
-	      case 'data':
-	        if (event[field] === undefined) {
-	          event[field] = value;
-	        } else {
-	          event[field] += `\n${value}`;
-	        }
-	        break
-	      case 'retry':
-	        if (isASCIINumber(value)) {
-	          event[field] = value;
-	        }
-	        break
-	      case 'id':
-	        if (isValidLastEventId(value)) {
-	          event[field] = value;
-	        }
-	        break
-	      case 'event':
-	        if (value.length > 0) {
-	          event[field] = value;
-	        }
-	        break
+	    if (isFieldName(line, fieldLength, DATA)) {
+	      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+	        throw createMaxEventSizeExceededError()
+	      }
+	      const valueBytes = line.length - valueStart;
+	      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes;
+	      this.setEventFieldSize('data', dataSize);
+
+	      const value = line.toString('utf8', valueStart);
+
+	      if (event.data === undefined) {
+	        event.data = value;
+	      } else {
+	        event.data += `\n${value}`;
+	      }
+	      this.dataLineCount++;
+	      return
 	    }
+
+	    if (isFieldName(line, fieldLength, RETRY)) {
+	      if (isASCIINumberBytes(line, valueStart)) {
+	        this.setEventFieldSize('retry', line.length - valueStart);
+	        event.retry = line.toString('utf8', valueStart);
+	      }
+	      return
+	    }
+
+	    if (isFieldName(line, fieldLength, ID)) {
+	      if (isValidLastEventIdBytes(line, valueStart)) {
+	        this.setEventFieldSize('id', line.length - valueStart);
+	        event.id = line.toString('utf8', valueStart);
+	      }
+	      return
+	    }
+
+	    if (isFieldName(line, fieldLength, EVENT)) {
+	      if (valueStart < line.length) {
+	        this.setEventFieldSize('event', line.length - valueStart);
+	        event.event = line.toString('utf8', valueStart);
+	      }
+	    }
+	  }
+
+	  setEventFieldSize (field, size) {
+	    const eventSize = this.eventSize - this.eventFieldSizes[field] + size;
+	    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+	      throw createMaxEventSizeExceededError()
+	    }
+	    this.eventSize = eventSize;
+	    this.eventFieldSizes[field] = size;
 	  }
 
 	  /**
@@ -27759,12 +28070,159 @@ function requireEventsourceStream () {
 	  }
 
 	  clearEvent () {
-	    this.event = {
-	      data: undefined,
-	      event: undefined,
-	      id: undefined,
-	      retry: undefined
-	    };
+	    this.event.data = undefined;
+	    this.event.event = undefined;
+	    this.event.id = undefined;
+	    this.event.retry = undefined;
+	    this.eventSize = 0;
+	    this.dataLineCount = 0;
+	    this.eventFieldSizes.data = 0;
+	    this.eventFieldSizes.event = 0;
+	    this.eventFieldSizes.id = 0;
+	    this.eventFieldSizes.retry = 0;
+	  }
+
+	  hasPendingEvent () {
+	    return this.event.data !== undefined ||
+	      this.event.event !== undefined ||
+	      this.event.id !== undefined ||
+	      this.event.retry !== undefined
+	  }
+
+	  hasCurrentByte () {
+	    return this.chunkIndex < this.chunks.length &&
+	      this.pos < this.chunks[this.chunkIndex].length
+	  }
+
+	  currentByte () {
+	    return this.chunks[this.chunkIndex][this.pos]
+	  }
+
+	  consumeCurrentByte () {
+	    this.advanceCursor();
+	    this.syncLineStartToCursor();
+	  }
+
+	  advanceCursor () {
+	    this.pos++;
+
+	    while (this.chunkIndex < this.chunks.length && this.pos >= this.chunks[this.chunkIndex].length) {
+	      this.chunkIndex++;
+	      this.pos = 0;
+	    }
+	  }
+
+	  syncLineStartToCursor () {
+	    this.lineChunkIndex = this.chunkIndex;
+	    this.linePos = this.pos;
+	    this.lineLength = 0;
+	    this.dropConsumedChunks();
+	  }
+
+	  dropConsumedChunks () {
+	    if (this.lineChunkIndex > 0) {
+	      const consumed = this.lineChunkIndex;
+	      this.chunks.splice(0, consumed);
+	      this.lineChunkIndex = 0;
+	      this.chunkIndex -= consumed;
+	    }
+
+	    if (this.chunkIndex === this.chunks.length) {
+	      this.chunks.length = 0;
+	      this.chunkIndex = 0;
+	      this.pos = 0;
+	      this.lineChunkIndex = 0;
+	      this.linePos = 0;
+	    }
+	  }
+
+	  readLine () {
+	    if (this.lineChunkIndex === this.chunkIndex) {
+	      return this.chunks[this.chunkIndex].subarray(this.linePos, this.pos)
+	    }
+
+	    const chunks = [];
+	    let length = 0;
+
+	    for (let i = this.lineChunkIndex; i <= this.chunkIndex; i++) {
+	      const chunk = this.chunks[i];
+	      const start = i === this.lineChunkIndex ? this.linePos : 0;
+	      const end = i === this.chunkIndex ? this.pos : chunk.length;
+	      const slice = chunk.subarray(start, end);
+	      length += slice.length;
+	      chunks.push(slice);
+	    }
+
+	    return Buffer.concat(chunks, length)
+	  }
+
+	  peekBufferedByte (offset) {
+	    let chunkIndex = this.lineChunkIndex;
+	    let pos = this.linePos;
+
+	    while (chunkIndex < this.chunks.length) {
+	      const chunk = this.chunks[chunkIndex];
+	      const remaining = chunk.length - pos;
+
+	      if (offset < remaining) {
+	        return chunk[pos + offset]
+	      }
+
+	      offset -= remaining;
+	      chunkIndex++;
+	      pos = 0;
+	    }
+	  }
+
+	  discardLeadingBytes (count) {
+	    while (count > 0 && this.lineChunkIndex < this.chunks.length) {
+	      const chunk = this.chunks[this.lineChunkIndex];
+	      const remaining = chunk.length - this.linePos;
+
+	      if (count < remaining) {
+	        this.linePos += count;
+	        count = 0;
+	      } else {
+	        count -= remaining;
+	        this.lineChunkIndex++;
+	        this.linePos = 0;
+	      }
+	    }
+
+	    this.chunkIndex = this.lineChunkIndex;
+	    this.pos = this.linePos;
+	    this.dropConsumedChunks();
+	  }
+
+	  handleBOM () {
+	    const first = this.peekBufferedByte(0);
+	    const second = this.peekBufferedByte(1);
+	    const third = this.peekBufferedByte(2);
+
+	    if (second === undefined) {
+	      if (first === BOM[0]) {
+	        return true
+	      }
+
+	      this.checkBOM = false;
+	      return true
+	    }
+
+	    if (third === undefined) {
+	      if (first === BOM[0] && second === BOM[1]) {
+	        return true
+	      }
+
+	      this.checkBOM = false;
+	      return false
+	    }
+
+	    if (first === BOM[0] && second === BOM[1] && third === BOM[2]) {
+	      this.discardLeadingBytes(3);
+	    }
+
+	    this.checkBOM = false;
+	    return !this.hasCurrentByte()
 	  }
 	}
 
@@ -27792,6 +28250,7 @@ function requireEventsource () {
 	const { delay } = requireUtil();
 	const { kEnumerableProperty } = requireUtil$7();
 	const { environmentSettingsObject } = requireUtil$6();
+	const { getGlobalDispatcher } = requireGlobal();
 
 	let experimentalWarned = false;
 
@@ -28073,6 +28532,7 @@ function requireEventsource () {
 
 	      const eventSourceStream = new EventSourceStream({
 	        eventSourceSettings: this.#state,
+	        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
 	        push: (event) => {
 	          this.dispatchEvent(createFastMessageEvent(
 	            event.type,
@@ -28251,7 +28711,8 @@ function requireEventsource () {
 	  },
 	  {
 	    key: 'dispatcher', // undici only
-	    converter: webidl.converters.any
+	    converter: webidl.converters.any,
+	    defaultValue: () => getGlobalDispatcher()
 	  }
 	]);
 
@@ -39273,28 +39734,6 @@ function requireInternalPatternHelper () {
 
 var internalPattern = {};
 
-var concatMap;
-var hasRequiredConcatMap;
-
-function requireConcatMap () {
-	if (hasRequiredConcatMap) return concatMap;
-	hasRequiredConcatMap = 1;
-	concatMap = function (xs, fn) {
-	    var res = [];
-	    for (var i = 0; i < xs.length; i++) {
-	        var x = fn(xs[i], i);
-	        if (isArray(x)) res.push.apply(res, x);
-	        else res.push(x);
-	    }
-	    return res;
-	};
-
-	var isArray = Array.isArray || function (xs) {
-	    return Object.prototype.toString.call(xs) === '[object Array]';
-	};
-	return concatMap;
-}
-
 var balancedMatch;
 var hasRequiredBalancedMatch;
 
@@ -39371,76 +39810,260 @@ var hasRequiredBraceExpansion;
 function requireBraceExpansion () {
 	if (hasRequiredBraceExpansion) return braceExpansion;
 	hasRequiredBraceExpansion = 1;
-	var concatMap = requireConcatMap();
 	var balanced = requireBalancedMatch();
 
 	braceExpansion = expandTop;
 
-	var escSlash = '\0SLASH'+Math.random()+'\0';
-	var escOpen = '\0OPEN'+Math.random()+'\0';
-	var escClose = '\0CLOSE'+Math.random()+'\0';
-	var escComma = '\0COMMA'+Math.random()+'\0';
-	var escPeriod = '\0PERIOD'+Math.random()+'\0';
+	var escSlash = '\0SLASH' + Math.random().toFixed(16) + '\0';
+	var escOpen = '\0OPEN' + Math.random().toFixed(16) + '\0';
+	var escClose = '\0CLOSE' + Math.random().toFixed(16) + '\0';
+	var escComma = '\0COMMA' + Math.random().toFixed(16) + '\0';
+	var escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\0';
+
+	var EXPANSION_MAX = 100000;
+
+	// `EXPANSION_MAX` caps the *number* of expansions, but not their length. An
+	// input like `'{a,b}'.repeat(1500)` stays under that count - its output is
+	// truncated to 100k results - while making every result ~1500 characters
+	// long. The result set, and the intermediate arrays built while combining
+	// brace sets, then grow large enough to exhaust memory and crash the process
+	// (CVE-2026-14257). `EXPANSION_MAX_LENGTH` bounds the total number of
+	// characters the accumulator may hold at any point, so memory stays flat no
+	// matter how many brace groups are chained. The limit sits well above any
+	// realistic expansion (100k results hitting `EXPANSION_MAX` measure ~1M
+	// characters) so legitimate input is unaffected.
+	var EXPANSION_MAX_LENGTH = 4000000;
+
+	// `expand` recurses once per level of brace *nesting* - both when expanding a
+	// set's comma members and when re-wrapping a set whose body is a single part.
+	// The CVE-2026-14257 fix made the *tail* iterative (recursion on `m.post`, one
+	// level per chained group), which left nesting depth unbounded: about 3,100
+	// levels of `{{{...a,b...}}}` - only ~6KB of input - exhausted the native stack
+	// and crashed the process. `EXPANSION_MAX_DEPTH` bounds how deep the parser
+	// will follow nesting. It sits far above any realistic pattern and well below
+	// the depth at which the stack runs out.
+	var EXPANSION_MAX_DEPTH = 1000;
+
+	// Bash keeps a quirk where a brace group followed by a comma set still expands
+	// (`{a},b}`). The parser implements it by rewriting the string and restarting
+	// the scan, absorbing one `}` per pass. `n` trailing braces therefore cost `n`
+	// full passes over a string that itself grows by one `escClose` sentinel each
+	// time - quadratic in `n`, with a ~26x constant from the sentinel's length.
+	// 128KB of `'{a}' + '}'.repeat(n) + ',z}'` blocked the event loop for 27
+	// seconds to produce two results. `EXPANSION_MAX_REWRITES` bounds how many
+	// times the scan may restart. Real `{a},b}` input needs a handful.
+	var EXPANSION_MAX_REWRITES = 1000;
+
+	// `EXPANSION_MAX_STEPS` bounds the work one `expandTop` call does, which `max`,
+	// `maxLength` and `maxDepth` don't: nested sets are rescanned at every level
+	// and chained groups each rebuild up to `max` results, so 2KB of input could
+	// block the event loop for over 30 seconds. Each character scanned, result
+	// built and sequence value generated is a step, and each `expand` call costs
+	// `CALL_STEPS` more. Past the budget, the set being expanded and everything
+	// after it stay literal. A glob needs a few hundred steps, and nesting all the
+	// way to `EXPANSION_MAX_DEPTH` about 4M.
+	var EXPANSION_MAX_STEPS = 20000000;
+
+	// What one `expand` call costs on top of what it scans and builds. Setting
+	// one up takes about as long as scanning 16 characters, and a set whose
+	// results are wrapped to be expanded again makes one call per result, each
+	// scanning and building next to nothing: 64KB of
+	// `('{{' + ','.repeat(316) + '}{' + ','.repeat(316) + '}}').repeat(n)` made
+	// 4M such calls, which spent the budget three times as slowly as anything
+	// else.
+	var CALL_STEPS = 16;
 
 	function numeric(str) {
-	  return parseInt(str, 10) == str
-	    ? parseInt(str, 10)
-	    : str.charCodeAt(0);
+	  return parseInt(str, 10) == str ? parseInt(str, 10) : str.charCodeAt(0)
 	}
 
 	function escapeBraces(str) {
-	  return str.split('\\\\').join(escSlash)
-	            .split('\\{').join(escOpen)
-	            .split('\\}').join(escClose)
-	            .split('\\,').join(escComma)
-	            .split('\\.').join(escPeriod);
+	  return str
+	    .split('\\\\')
+	    .join(escSlash)
+	    .split('\\{')
+	    .join(escOpen)
+	    .split('\\}')
+	    .join(escClose)
+	    .split('\\,')
+	    .join(escComma)
+	    .split('\\.')
+	    .join(escPeriod)
 	}
 
 	function unescapeBraces(str) {
-	  return str.split(escSlash).join('\\')
-	            .split(escOpen).join('{')
-	            .split(escClose).join('}')
-	            .split(escComma).join(',')
-	            .split(escPeriod).join('.');
+	  return str
+	    .split(escSlash)
+	    .join('\\')
+	    .split(escOpen)
+	    .join('{')
+	    .split(escClose)
+	    .join('}')
+	    .split(escComma)
+	    .join(',')
+	    .split(escPeriod)
+	    .join('.')
 	}
 
+	// Like `target.push(...items)` but doesn't overflow the stack
+	function pushAll(target, items) {
+	  for (var i = 0; i < items.length; i++) {
+	    target.push(items[i]);
+	  }
+	}
+
+	// `balanced`, run on `masked` (see `maskUnmatchedOpens`), sliced from `str`
+	// and charged for the characters it walks: up to the group's `}`, or the
+	// whole string when there is no match or unmatched `{` come first, which
+	// `unmatched` then flags for masking. Once a call overdraws the budget, it
+	// and every later one return undefined, so the rest stays literal.
+	//
+	// `budget` is `{ remaining }`, one counter shared by every level and group of
+	// an `expandTop` call, so the bound holds for the call as a whole.
+	function balancedWithBudget(str, masked, budget) {
+	  if (budget.remaining < 0) {
+	    return undefined
+	  }
+	  var r = balanced.range('{', '}', masked);
+	  var unmatched = r !== undefined && masked.indexOf('{') < r[0];
+	  budget.remaining -= r && !unmatched ? r[1] + 1 : str.length;
+	  if (!r || budget.remaining < 0) {
+	    return undefined
+	  }
+	  return {
+	    end: r[1],
+	    pre: str.slice(0, r[0]),
+	    body: str.slice(r[0] + 1, r[1]),
+	    post: str.slice(r[1] + 1),
+	    unmatched: unmatched,
+	  }
+	}
+
+	// `masked` with every `{` that has no matching `}` swapped for a `\0`, which
+	// keeps the length, so a scan of it still lines up with the string it was
+	// made from. Such a `{` is literal either way, but `balanced` only learns that
+	// one is unmatched by reading to the end of the string, so with one at the
+	// head of every group (`'{a,{b,c}'.repeat(n)`) each scan read the rest of the
+	// input. That was quadratic, and once the step budget charged for it, it ran
+	// out partway through and left the rest literal. A scan of the masked copy
+	// stops at the group's `}`. It is one pass, charged as such.
+	function maskUnmatchedOpens(masked, budget) {
+	  budget.remaining -= masked.length;
+	  var open = [];
+	  for (var i = 0; i < masked.length; i++) {
+	    var c = masked.charCodeAt(i);
+	    if (c === 0x7b) {
+	      open.push(i);
+	    } else if (c === 0x7d && open.length) {
+	      open.pop();
+	    }
+	  }
+	  var out = '';
+	  var last = 0;
+	  for (var j = 0; j < open.length; j++) {
+	    out += masked.slice(last, open[j]) + '\0';
+	    last = open[j] + 1;
+	  }
+	  return out + masked.slice(last)
+	}
+
+	// Whether `str` has a `,` not followed by another `,`, with a `}` after it on
+	// the same line - what `/,(?!,).*\}/.test(str)` asks, answered in one pass from
+	// the end. The regex tries every `,` and backtracks through the rest of its
+	// line from each, which is quadratic, and the `{a},b}` rewrite asks again on
+	// every pass. Like a scan, it is charged for the whole string and refused if
+	// that overdraws the budget.
+	function commaSetFollows(str, budget) {
+	  budget.remaining -= str.length;
+	  if (budget.remaining < 0) {
+	    return false
+	  }
+	  // Whether a `}` follows the current position before the line ends
+	  var close = false;
+	  for (var i = str.length - 1; i >= 0; i--) {
+	    var c = str.charCodeAt(i);
+	    if (c === 0x7d) {
+	      close = true;
+	    } else if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
+	      // A line terminator, which `.` does not match
+	      close = false;
+	    } else if (c === 0x2c && close && str.charCodeAt(i + 1) !== 0x2c) {
+	      return true
+	    }
+	  }
+	  return false
+	}
 
 	// Basically just str.split(","), but handling cases
 	// where we have nested braced sections, which should be
 	// treated as individual members, like {a,{b,c},d}
-	function parseCommaParts(str) {
-	  if (!str)
-	    return [''];
-
+	//
+	// Returns `undefined` if the step budget runs out before the whole set is
+	// split, since splitting what is left on every comma would tear apart the
+	// nested sets it still holds.
+	function parseCommaParts(str, budget) {
 	  var parts = [];
-	  var m = balanced('{', '}', str);
 
-	  if (!m)
-	    return str.split(',');
+	  // Walk the brace groups iteratively. Recursing on `post` once per group let a
+	  // chain of them exhaust the stack - the parsing-side counterpart to
+	  // the `expand` overflow fixed for CVE-2026-14257, and not something `max` or
+	  // `maxLength` can bound, since it happens before expansion.
+	  //
+	  // The part the next chunk continues
+	  var carry = '';
 
-	  var pre = m.pre;
-	  var body = m.body;
-	  var post = m.post;
-	  var p = pre.split(',');
+	  for (;;) {
+	    // A set's body holds no unmatched `{`, so there is nothing to mask.
+	    var m = balancedWithBudget(str, str, budget);
 
-	  p[p.length-1] += '{' + body + '}';
-	  var postParts = parseCommaParts(post);
-	  if (post.length) {
-	    p[p.length-1] += postParts.shift();
-	    p.push.apply(p, postParts);
+	    if (budget.remaining < 0) {
+	      return undefined
+	    }
+
+	    if (!m) {
+	      var tail = str.split(',');
+	      tail[0] = carry + tail[0];
+	      pushAll(parts, tail);
+	      return parts
+	    }
+
+	    var pre = m.pre;
+	    var body = m.body;
+	    var post = m.post;
+	    var p = pre.split(',');
+
+	    p[0] = carry + p[0];
+	    p[p.length - 1] += '{' + body + '}';
+
+	    if (!post.length) {
+	      pushAll(parts, p);
+	      return parts
+	    }
+
+	    carry = p.pop();
+	    pushAll(parts, p);
+	    str = post;
 	  }
+	}
 
-	  parts.push.apply(parts, p);
-
-	  return parts;
+	// An option that is left out or null, or that is NaN, gets its default. Every
+	// comparison against NaN is false, so a NaN bound would never be reached:
+	// `{ maxSteps: NaN }` let 15KB of input block the event loop for 16 seconds,
+	// and `{ maxDepth: NaN }` overflowed the stack again (CVE-2026-102278). Pass
+	// `Infinity` to lift a bound.
+	function bound(value, fallback) {
+	  return value == null || isNaN(value) ? fallback : value
 	}
 
 	function expandTop(str, options) {
-	  if (!str)
-	    return [];
+	  if (!str) return []
 
 	  options = options || {};
-	  var max = options.max == null ? Infinity : options.max;
+	  var max = bound(options.max, EXPANSION_MAX);
+	  var maxLength = bound(options.maxLength, EXPANSION_MAX_LENGTH);
+	  var maxDepth = bound(options.maxDepth, EXPANSION_MAX_DEPTH);
+	  var maxRewrites = bound(options.maxRewrites, EXPANSION_MAX_REWRITES);
+	  var maxSteps = bound(options.maxSteps, EXPANSION_MAX_STEPS);
 
 	  // I don't know why Bash 4.3 does this, but it does.
 	  // Anything starting with {} will have the first two bytes preserved
@@ -39452,129 +40075,431 @@ function requireBraceExpansion () {
 	    str = '\\{\\}' + str.substr(2);
 	  }
 
-	  return expand(escapeBraces(str), max, true).map(unescapeBraces);
+	  return expand(
+	    escapeBraces(str),
+	    max,
+	    maxLength,
+	    maxDepth,
+	    0,
+	    maxRewrites,
+	    { remaining: maxSteps },
+	    true
+	  ).map(unescapeBraces)
 	}
 
 	function embrace(str) {
-	  return '{' + str + '}';
+	  return '{' + str + '}'
 	}
 	function isPadded(el) {
-	  return /^-?0\d/.test(el);
+	  return /^-?0\d/.test(el)
 	}
 
 	function lte(i, y) {
-	  return i <= y;
+	  return i <= y
 	}
 	function gte(i, y) {
-	  return i >= y;
+	  return i >= y
 	}
 
-	function expand(str, max, isTop) {
-	  var expansions = [];
+	// Build `{ acc[a] + pre + values[v] }` for every combination, capping the
+	// number of results at `max` and the total number of characters at `maxLength`.
+	// This is the one place output grows, so bounding it here keeps the single
+	// accumulator - and therefore memory - flat regardless of how many brace groups
+	// are combined (CVE-2026-14257). Each result built is a step, since `max` and
+	// `maxLength` bound one combination, not how many brace groups are combined.
+	//
+	// `base[a]` is the length of the part of `acc[a]` that predates the current
+	// empty-drop baseline (see `expand`). The matching baselines for the results
+	// are appended to `outBase`, which the caller carries forward alongside them.
+	function combine(
+	  acc,
+	  base,
+	  pre,
+	  values,
+	  max,
+	  maxLength,
+	  dropEmpties,
+	  outBase,
+	  budget
+	) {
+	  var out = [];
+	  var length = 0;
+	  // Bash drops empty results at the top level, and they don't count against
+	  // `max`, so `max` bounds the number of *kept* results. "Empty" means "adds
+	  // nothing past the baseline", not "empty overall", and only an `acc[a] + pre`
+	  // that adds nothing can make one, so for those the empty values are skipped
+	  // without being visited. Visiting them one at a time let a set of empties
+	  // cost `acc.length * values.length` while keeping nothing.
+	  var nonEmpty;
+	  outer: for (var a = 0; a < acc.length; a++) {
+	    var prefix = acc[a] + pre;
+	    var vs = values;
+	    if (dropEmpties && prefix.length === base[a]) {
+	      if (!nonEmpty) nonEmpty = values.filter(Boolean);
+	      vs = nonEmpty;
+	    }
+	    for (var v = 0; v < vs.length; v++) {
+	      if (out.length >= max) break outer
+	      var expansion = prefix + vs[v];
+	      if (length + expansion.length > maxLength) break outer
+	      out.push(expansion);
+	      outBase.push(base[a]);
+	      length += expansion.length;
+	    }
+	  }
+	  budget.remaining -= out.length;
+	  return out
+	}
 
-	  // The `{a},b}` rewrite below restarts expansion on a rewritten string with
-	  // the same `max` and `isTop = true`. Loop instead of recursing so a long run
-	  // of non-expanding `{}` groups can't exhaust the call stack.
+	// The expansion values of a single numeric (`1..5`) or alphabetic (`a..e..2`)
+	// sequence body, or `undefined` if the step budget runs out generating them.
+	function expandSequence(body, isAlphaSequence, max, maxLength, budget) {
+	  var n = body.split(/\.\./);
+	  var N = [];
+	  // A sequence body always splits into two or three parts, but the compiler
+	  // can't know that.
+	  /* c8 ignore start */
+	  if (n[0] === undefined || n[1] === undefined) {
+	    return N
+	  }
+	  /* c8 ignore stop */
+	  var x = numeric(n[0]);
+	  var y = numeric(n[1]);
+	  var width = Math.max(n[0].length, n[1].length);
+	  var incr =
+	    n.length === 3 && n[2] !== undefined ?
+	      Math.max(Math.abs(numeric(n[2])), 1)
+	    : 1;
+	  var test = lte;
+	  var reverse = y < x;
+	  if (reverse) {
+	    incr *= -1;
+	    test = gte;
+	  }
+	  var pad = n.some(isPadded);
+	  // A padded value is built a character at a time to `width`, which the input
+	  // sets, so it costs one step per character: 64KB of
+	  // `('{' + '0'.repeat(100) + '..99999}').repeat(n)` took 7 seconds charged
+	  // one step per value.
+	  var cost = pad ? width : 1;
+
+	  var length = 0;
+	  for (var i = x; test(i, y) && N.length < max; i += incr) {
+	    // Each value is a step. `max` and `maxLength` bound one sequence, but a
+	    // chain of them still generated up to `max` values each, however few
+	    // combining could keep.
+	    budget.remaining -= cost;
+	    if (budget.remaining < 0) {
+	      return undefined
+	    }
+	    var c;
+	    if (isAlphaSequence) {
+	      c = String.fromCharCode(i);
+	      if (c === '\\') {
+	        c = '';
+	      }
+	    } else {
+	      c = String(i);
+	      if (pad) {
+	        var need = width - c.length;
+	        if (need > 0) {
+	          var z = new Array(need + 1).join('0');
+	          if (i < 0) {
+	            c = '-' + z + c.slice(1);
+	          } else {
+	            c = z + c;
+	          }
+	        }
+	      }
+	    }
+	    if (length + c.length > maxLength) break
+	    N.push(c);
+	    length += c.length;
+	  }
+	  return N
+	}
+
+	function expand(
+	  str,
+	  max,
+	  maxLength,
+	  maxDepth,
+	  depth,
+	  maxRewrites,
+	  budget,
+	  isTop
+	) {
+	  // An overdraft here makes the first scan refuse, so `str` stays literal.
+	  budget.remaining -= CALL_STEPS;
+
+	  // Too deeply nested to keep following: treat the rest as literal, the same
+	  // way a group that cannot expand is already handled. Truncating rather than
+	  // throwing keeps expansion total, matching `max` and `maxLength`.
+	  if (depth > maxDepth) {
+	    return [str]
+	  }
+
+	  // Consume the string's top-level brace groups left to right, threading a
+	  // running set of combined prefixes (`acc`). Expanding the tail iteratively -
+	  // rather than recursing on `m.post` once per group - keeps the native stack
+	  // depth constant, so deeply chained input (`'{a,b}'.repeat(3000)`) can no
+	  // longer overflow the stack, and leaves a single accumulator whose size
+	  // `maxLength` bounds directly (CVE-2026-14257).
+	  var acc = [''];
+
+	  // Bash drops empty results, but only when the *first* group of the run is a
+	  // comma set - a sequence like `{a..\}` may legitimately yield ''. The drop
+	  // is on the final strings, so it is applied to whichever `combine` produces
+	  // them (the one with no brace set left in the tail).
+	  //
+	  // The old implementation recursed on `m.post`, so the drop tested only the
+	  // expansion of the current call's substring. The `{a},b}` rewrite below turns
+	  // `isTop` back on part-way through a string, starting a fresh such run, so
+	  // the drop must ignore whatever `acc` already holds from earlier groups.
+	  // `accBase[a]` records how much of `acc[a]` predates the current run;
+	  // `combine` treats an expansion as empty when it adds nothing past that.
+	  var accBase = [0];
+	  // How many times the `{a},b}` rewrite below has restarted the scan. Each pass
+	  // re-reads the whole string, so leaving this unbounded is quadratic.
+	  var rewrites = 0;
+	  var dropEmpties = false;
+	  var firstGroup = true;
+	  // `str` with its unmatched `{` masked, once a scan has run into them
+	  var masked = str;
+	  var nextBase;
+
 	  for (;;) {
-	    var m = balanced('{', '}', str);
-	    if (!m || /\$$/.test(m.pre)) return [str];
+	    var m = balancedWithBudget(str, masked, budget);
+
+	    // No brace set left, or no step budget left to look for one: the rest of
+	    // the string is literal.
+	    if (!m) {
+	      return combine(
+	        acc,
+	        accBase,
+	        str,
+	        [''],
+	        max,
+	        maxLength,
+	        dropEmpties,
+	        [],
+	        budget
+	      )
+	    }
+	    if (m.unmatched) {
+	      masked = maskUnmatchedOpens(masked, budget);
+	    }
+
+	    // no need to expand pre, since it is guaranteed to be free of brace-sets
+	    var pre = m.pre;
+
+	    // This set and the rest of the string, literal: for a set that cannot
+	    // expand, and for one the step budget runs out on. Once it is overdrawn,
+	    // every set still being expanded, at every level, stays literal like this -
+	    // otherwise each level above would go on combining, and wrapping and
+	    // expanding again, results the budget was too small for.
+	    var literal = function () {
+	      return combine(
+	        acc,
+	        accBase,
+	        pre + '{' + m.body + '}' + m.post,
+	        [''],
+	        max,
+	        maxLength,
+	        dropEmpties,
+	        [],
+	        budget
+	      )
+	    };
+
+	    // For compatibility reasons, `${` is not eligible for brace expansion, and
+	    // on the 1.x line it suppresses expansion of the rest of the string too:
+	    // the whole remainder is literal. The 2.x and 5.x lines instead keep
+	    // expanding the tail, which is what bash does, but changing that here would
+	    // be a breaking change for 1.x consumers. Routed through `combine` so the
+	    // result is still bounded by `max` and `maxLength`.
+	    if (/\$$/.test(pre)) {
+	      return combine(
+	        acc,
+	        accBase,
+	        str,
+	        [''],
+	        max,
+	        maxLength,
+	        dropEmpties,
+	        [],
+	        budget
+	      )
+	    }
 
 	    var isNumericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(m.body);
-	    var isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(m.body);
+	    var isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(
+	      m.body
+	    );
 	    var isSequence = isNumericSequence || isAlphaSequence;
 	    var isOptions = m.body.indexOf(',') >= 0;
 	    if (!isSequence && !isOptions) {
 	      // {a},b}
-	      if (m.post.match(/,(?!,).*\}/)) {
+	      if (rewrites < maxRewrites && commaSetFollows(m.post, budget)) {
+	        rewrites++;
 	        str = m.pre + '{' + m.body + escClose + m.post;
+	        // Taking a `}` away never gives an unmatched `{` a partner, so what
+	        // is masked stays unmatched. The `{` it closed can be left without
+	        // one, and the next scan masks it.
+	        masked =
+	          masked.slice(0, m.end) + escClose + masked.slice(m.end + 1);
+	        // The rewritten string is expanded as if it were a fresh top-level one,
+	        // so start a new empty-drop run: anchor the baseline at what `acc`
+	        // holds now, and let the next expanding group decide whether to drop.
 	        isTop = true;
+	        firstGroup = true;
+	        dropEmpties = false;
+	        accBase = [];
+	        for (var b = 0; b < acc.length; b++) {
+	          accBase.push(acc[b].length);
+	        }
 	        continue
 	      }
-	      return [str];
+	      // Nothing here expands, so the whole remaining string is literal.
+	      return literal()
 	    }
 
-	    var n;
+	    if (firstGroup) {
+	      dropEmpties = isTop && !isSequence;
+	      firstGroup = false;
+	    }
+
+	    var values;
 	    if (isSequence) {
-	      n = m.body.split(/\.\./);
+	      values = expandSequence(
+	        m.body,
+	        isAlphaSequence,
+	        max,
+	        maxLength,
+	        budget
+	      );
+	      if (!values) {
+	        return literal()
+	      }
 	    } else {
-	      n = parseCommaParts(m.body);
-	      if (n.length === 1) {
+	      var n = parseCommaParts(m.body, budget);
+	      // The step budget ran out partway through the set.
+	      if (!n) {
+	        return literal()
+	      }
+	      if (n.length === 1 && n[0] !== undefined) {
 	        // x{{a,b}}y ==> x{a}y x{b}y
-	        n = expand(n[0], max, false).map(embrace);
+	        n = expand(
+	          n[0],
+	          max,
+	          maxLength,
+	          maxDepth,
+	          depth + 1,
+	          maxRewrites,
+	          budget,
+	          false
+	        ).map(embrace);
+	        // The step budget ran out expanding the set's only part.
+	        if (budget.remaining < 0) {
+	          return literal()
+	        }
+	        //XXX is this necessary? Can't seem to hit it in tests.
+	        /* c8 ignore start */
 	        if (n.length === 1) {
-	          var post = m.post.length
-	            ? expand(m.post, max, false)
-	            : [''];
-	          return post.map(function(p) {
-	            return m.pre + n[0] + p;
-	          });
-	        }
-	      }
-	    }
-
-	    // at this point, n is the parts, and we know it's not a comma set
-	    // with a single entry.
-
-	    // no need to expand pre, since it is guaranteed to be free of brace-sets
-	    var pre = m.pre;
-	    var post = m.post.length
-	      ? expand(m.post, max, false)
-	      : [''];
-
-	    var N;
-
-	    if (isSequence) {
-	      var x = numeric(n[0]);
-	      var y = numeric(n[1]);
-	      var width = Math.max(n[0].length, n[1].length);
-	      var incr = n.length == 3
-	        ? Math.max(Math.abs(numeric(n[2])), 1)
-	        : 1;
-	      var test = lte;
-	      var reverse = y < x;
-	      if (reverse) {
-	        incr *= -1;
-	        test = gte;
-	      }
-	      var pad = n.some(isPadded);
-
-	      N = [];
-
-	      for (var i = x; test(i, y) && N.length < max; i += incr) {
-	        var c;
-	        if (isAlphaSequence) {
-	          c = String.fromCharCode(i);
-	          if (c === '\\')
-	            c = '';
-	        } else {
-	          c = String(i);
-	          if (pad) {
-	            var need = width - c.length;
-	            if (need > 0) {
-	              var z = new Array(need + 1).join('0');
-	              if (i < 0)
-	                c = '-' + z + c.slice(1);
-	              else
-	                c = z + c;
-	            }
+	          nextBase = [];
+	          var single = combine(
+	            acc,
+	            accBase,
+	            pre + n[0],
+	            [''],
+	            max,
+	            maxLength,
+	            dropEmpties && !m.post.length,
+	            nextBase,
+	            budget
+	          );
+	          if (budget.remaining < 0) {
+	            return literal()
 	          }
+	          acc = single;
+	          accBase = nextBase;
+	          if (!m.post.length) break
+	          str = m.post;
+	          masked = masked.slice(m.end + 1);
+	          continue
 	        }
-	        N.push(c);
+	        /* c8 ignore stop */
 	      }
-	    } else {
-	      N = concatMap(n, function(el) { return expand(el, max, false) });
+
+	      // Values that `combine` is going to drop as empty produce no result, so
+	      // they must not count against `max` - otherwise `{a,,b}` with `max: 2`
+	      // would stop at `['a', '']` and yield one result instead of two. Skipping
+	      // them outright keeps `values` bounded while leaving `max` a bound on
+	      // *kept* results. A value is dropped when it adds nothing past the
+	      // baseline, which is what `combine` tests.
+	      var dropsEmpties = dropEmpties && !m.post.length && !pre;
+	      for (var d = 0; dropsEmpties && d < acc.length; d++) {
+	        if (acc[d].length !== accBase[d]) {
+	          dropsEmpties = false;
+	        }
+	      }
+
+	      values = [];
+	      var valuesLength = 0;
+	      outer: for (var j = 0; j < n.length; j++) {
+	        var expanded = expand(
+	          n[j],
+	          max,
+	          maxLength,
+	          maxDepth,
+	          depth + 1,
+	          maxRewrites,
+	          budget,
+	          false
+	        );
+	        // The step budget ran out expanding a member.
+	        if (budget.remaining < 0) {
+	          return literal()
+	        }
+	        for (var k = 0; k < expanded.length; k++) {
+	          var v = expanded[k];
+	          if (dropsEmpties && !v) continue
+	          if (
+	            values.length >= max ||
+	            valuesLength + v.length > maxLength
+	          ) {
+	            break outer
+	          }
+	          values.push(v);
+	          valuesLength += v.length;
+	        }
+	      }
 	    }
 
-	    for (var j = 0; j < N.length; j++) {
-	      for (var k = 0; k < post.length && expansions.length < max; k++) {
-	        var expansion = pre + N[j] + post[k];
-	        if (!isTop || isSequence || expansion)
-	          expansions.push(expansion);
-	      }
+	    nextBase = [];
+	    var next = combine(
+	      acc,
+	      accBase,
+	      pre,
+	      values,
+	      max,
+	      maxLength,
+	      dropEmpties && !m.post.length,
+	      nextBase,
+	      budget
+	    );
+	    // The step budget ran out combining the set's values in.
+	    if (budget.remaining < 0) {
+	      return literal()
 	    }
-
-	    return expansions;
+	    acc = next;
+	    accBase = nextBase;
+	    if (!m.post.length) break
+	    str = m.post;
+	    masked = masked.slice(m.end + 1);
 	  }
+
+	  return acc
 	}
 	return braceExpansion;
 }
@@ -44758,6 +45683,113 @@ function requireArtifactClient () {
 
 var artifactClientExports = requireArtifactClient();
 
+const quotedAtStart = /^"(?:[^"\\]|\\.)*"/;
+const wholeQuoted = /^"(?:[^"\\]|\\.)*"$/;
+const lineTerminator = /[\n\r\u2028\u2029]/;
+function isUnquotedName(text, from, to, { prefixed }) {
+    if (!prefixed)
+        return to > from;
+    return to - from > 2 && 'abciow'.includes(text[from]) && text[from + 1] === '/';
+}
+function isName(name, pattern) {
+    return wholeQuoted.test(name) || (!name.includes('"') && isUnquotedName(name, 0, name.length, pattern));
+}
+function splitNames(names, separator, pattern) {
+    var _a;
+    if (names.startsWith('"')) {
+        const first = (_a = quotedAtStart.exec(names)) === null || _a === void 0 ? void 0 : _a[0];
+        if (first === undefined || !names.startsWith(separator, first.length))
+            return null;
+        const second = names.slice(first.length + separator.length);
+        return isName(second, pattern) ? [first, second] : null;
+    }
+    const quote = names.indexOf('"');
+    if (quote !== -1) {
+        const firstEnd = quote - separator.length;
+        if (firstEnd < 0 || !names.startsWith(separator, firstEnd))
+            return null;
+        const second = names.slice(quote);
+        return isUnquotedName(names, 0, firstEnd, pattern) && wholeQuoted.test(second)
+            ? [names.slice(0, firstEnd), second]
+            : null;
+    }
+    for (let at = names.lastIndexOf(separator); at !== -1; at = at > 0 ? names.lastIndexOf(separator, at - 1) : -1) {
+        if (isUnquotedName(names, at + separator.length, names.length, pattern) && isUnquotedName(names, 0, at, pattern)) {
+            return [names.slice(0, at), names.slice(at + separator.length)];
+        }
+    }
+    return null;
+}
+function splitGitDiffStart(line) {
+    const start = 'diff --git ';
+    return line.startsWith(start) ? splitNames(line.slice(start.length), ' ', { prefixed: true }) : null;
+}
+function binaryFilesNames(line) {
+    const start = 'Binary files ';
+    const end = ' differ';
+    return line.startsWith(start) && line.endsWith(end) && line.length >= start.length + end.length
+        ? line.slice(start.length, line.length - end.length)
+        : null;
+}
+function splitBinaryFiles(line, prefixed) {
+    const names = binaryFilesNames(line);
+    return names === null ? null : splitNames(names, ' and ', { prefixed });
+}
+function zFunction(text) {
+    const z = new Array(text.length).fill(0);
+    let left = 0;
+    let right = 0;
+    for (let i = 1; i < text.length; i++) {
+        if (i < right)
+            z[i] = Math.min(right - i, z[i - left]);
+        while (i + z[i] < text.length && text[z[i]] === text[i + z[i]])
+            z[i]++;
+        if (i + z[i] > right) {
+            left = i;
+            right = i + z[i];
+        }
+    }
+    return z;
+}
+function splitUnixBinaryFilenames(line) {
+    const names = binaryFilesNames(line);
+    if (names === null || names.length === 0 || lineTerminator.test(names))
+        return null;
+    const separator = ' and ';
+    const z = zFunction(names.split('').reverse().join(''));
+    let best = null;
+    let bestSuffix = -1;
+    for (let at = names.indexOf(separator); at !== -1; at = names.indexOf(separator, at + 1)) {
+        const newNameLength = names.length - at - separator.length;
+        const shared = at === 0 ? 0 : z[names.length - at];
+        const suffix = Math.min(shared, at, newNameLength);
+        if (suffix >= bestSuffix) {
+            best = [names.slice(0, at), names.slice(at + separator.length)];
+            bestSuffix = suffix;
+        }
+    }
+    return best;
+}
+const timestampAfterSpace = /\s\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [+-]\d{4}/g;
+const whitespace = /\s/;
+function stripTimestamp(path) {
+    let lastTerminator = -1;
+    for (let i = path.length - 1; i >= 0; i--) {
+        if (lineTerminator.test(path[i])) {
+            lastTerminator = i;
+            break;
+        }
+    }
+    timestampAfterSpace.lastIndex = Math.max(0, lastTerminator);
+    const match = timestampAfterSpace.exec(path);
+    if (match === null)
+        return path;
+    let start = match.index;
+    while (start > 0 && whitespace.test(path[start - 1]))
+        start--;
+    return path.slice(0, start);
+}
+
 var LineType;
 (function (LineType) {
     LineType["INSERT"] = "insert";
@@ -44778,50 +45810,6 @@ var ColorSchemeType;
     ColorSchemeType["LIGHT"] = "light";
 })(ColorSchemeType || (ColorSchemeType = {}));
 
-const specials = [
-    '-',
-    '[',
-    ']',
-    '/',
-    '{',
-    '}',
-    '(',
-    ')',
-    '*',
-    '+',
-    '?',
-    '.',
-    '\\',
-    '^',
-    '$',
-    '|',
-];
-const regex = RegExp('[' + specials.join('\\') + ']', 'g');
-function escapeForRegExp(str) {
-    return str.replace(regex, '\\$&');
-}
-function unifyPath(path) {
-    return path ? path.replace(/\\/g, '/') : path;
-}
-function hashCode(text) {
-    let i, chr, len;
-    let hash = 0;
-    for (i = 0, len = text.length; i < len; i++) {
-        chr = text.charCodeAt(i);
-        hash = (hash << 5) - hash + chr;
-        hash |= 0;
-    }
-    return hash;
-}
-function max(arr) {
-    const length = arr.length;
-    let max = -Infinity;
-    for (let i = 0; i < length; i++) {
-        max = Math.max(max, arr[i]);
-    }
-    return max;
-}
-
 function getExtension(filename, language) {
     const filenameParts = filename.split('.');
     return filenameParts.length > 1 ? filenameParts[filenameParts.length - 1] : language;
@@ -44829,22 +45817,107 @@ function getExtension(filename, language) {
 function startsWithAny(str, prefixes) {
     return prefixes.reduce((startsWith, prefix) => startsWith || str.startsWith(prefix), false);
 }
+const isGitFileHeader = (line) => line.startsWith('diff --git') || line.startsWith('diff --combined');
+const formatPatchEnvelope = /^From (?:[0-9a-f]{40}|[0-9a-f]{64}) Mon Sep 17 00:00:00 2001$/;
+const carriageReturn = 13;
+function splitDiffLines(diffInput) {
+    var _a;
+    const firstLineBreak = (_a = /\r\n|\r|\n/.exec(diffInput)) === null || _a === void 0 ? void 0 : _a[0];
+    if (firstLineBreak === '\r') {
+        const lines = diffInput.split(/\r\n?|\n/);
+        return { rawLines: lines, diffLines: lines };
+    }
+    const pieces = diffInput.split('\n');
+    if (!diffInput.includes('\r'))
+        return { rawLines: pieces, diffLines: pieces };
+    const droppedCarriageReturns = firstLineBreak === '\r\n' ? 1 : 0;
+    const lastPiece = pieces.length - 1;
+    const contentEnds = pieces.map((piece, index) => (index < lastPiece ? contentEnd(piece) : piece.length));
+    const rawEnd = (piece, index) => Math.max(contentEnds[index], piece.length - droppedCarriageReturns);
+    if (pieces.some((piece, index) => endsLineAtCarriageReturn(piece, contentEnds[index]))) {
+        const lines = { rawLines: [], diffLines: [] };
+        pieces.forEach((piece, index) => splitAtCarriageReturns(piece, contentEnds[index], rawEnd(piece, index), lines));
+        return lines;
+    }
+    const diffLines = pieces.map((piece, index) => sliceUpTo(piece, contentEnds[index]));
+    const rawLines = pieces.map((piece, index) => {
+        const end = rawEnd(piece, index);
+        return end === contentEnds[index] ? diffLines[index] : sliceUpTo(piece, end);
+    });
+    return { rawLines, diffLines };
+}
+function contentEnd(piece) {
+    let end = piece.length;
+    while (end > 0 && piece.charCodeAt(end - 1) === carriageReturn)
+        end--;
+    return end;
+}
+function endsLineAtCarriageReturn(piece, contentEnd) {
+    const at = piece.indexOf('\r');
+    return at !== -1 && at < contentEnd;
+}
+function sliceUpTo(piece, end) {
+    return end === piece.length ? piece : piece.slice(0, end);
+}
+function splitAtCarriageReturns(piece, contentEnd, rawEnd, lines) {
+    let lineStart = 0;
+    for (let at = piece.indexOf('\r'); at !== -1 && at < contentEnd; at = piece.indexOf('\r', at + 1)) {
+        const line = piece.slice(lineStart, at);
+        lines.rawLines.push(line);
+        lines.diffLines.push(line);
+        lineStart = at + 1;
+    }
+    lines.rawLines.push(piece.slice(lineStart, rawEnd));
+    lines.diffLines.push(piece.slice(lineStart, contentEnd));
+}
+const gitEscapes = {
+    a: '\x07',
+    b: '\b',
+    t: '\t',
+    n: '\n',
+    v: '\v',
+    f: '\f',
+    r: '\r',
+    '"': '"',
+    '\\': '\\',
+};
+function isQuotedFilename(filename) {
+    return filename.length >= 2 && filename.startsWith('"') && filename.endsWith('"');
+}
+function unquoteFilename(filename) {
+    if (!isQuotedFilename(filename))
+        return filename;
+    return filename.slice(1, -1).replace(/(?:\\[0-3][0-7]{2})+|\\([abtnvfr"\\])/g, (escaped, char) => {
+        if (char !== undefined)
+            return gitEscapes[char];
+        const utf8 = escaped.replace(/\\([0-3][0-7]{2})/g, (_, octal) => `%${parseInt(octal, 8).toString(16).padStart(2, '0')}`);
+        try {
+            return decodeURIComponent(utf8);
+        }
+        catch (_a) {
+            return escaped;
+        }
+    });
+}
 const baseDiffFilenamePrefixes = ['a/', 'b/', 'i/', 'w/', 'c/', 'o/'];
-function getFilename(line, linePrefix, extraPrefix) {
+function getFilename(path, extraPrefix) {
     const prefixes = extraPrefix !== undefined ? [...baseDiffFilenamePrefixes, extraPrefix] : baseDiffFilenamePrefixes;
-    const FilenameRegExp = linePrefix
-        ? new RegExp(`^${escapeForRegExp(linePrefix)} "?(.+?)"?$`)
-        : new RegExp('^"?(.+?)"?$');
-    const [, filename = ''] = FilenameRegExp.exec(line) || [];
-    const matchingPrefix = prefixes.find(p => filename.indexOf(p) === 0);
-    const fnameWithoutPrefix = matchingPrefix ? filename.slice(matchingPrefix.length) : filename;
-    return fnameWithoutPrefix.replace(/\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [+-]\d{4}.*$/, '');
+    const filename = unquoteFilename(path);
+    const matchingPrefix = prefixes.find(p => filename.startsWith(p));
+    return matchingPrefix ? filename.slice(matchingPrefix.length) : filename;
 }
-function getSrcFilename(line, srcPrefix) {
-    return getFilename(line, '---', srcPrefix);
-}
-function getDstFilename(line, dstPrefix) {
-    return getFilename(line, '+++', dstPrefix);
+function getHeaderFilename(line, isGitDiff, extraPrefix) {
+    let path = line.slice(4);
+    if (path.endsWith('\t')) {
+        path = path.slice(0, -1);
+    }
+    else if (!isGitDiff && !isQuotedFilename(path)) {
+        const tab = path.indexOf('\t');
+        if (tab !== -1)
+            path = path.slice(0, tab);
+        path = stripTimestamp(path);
+    }
+    return getFilename(path, extraPrefix);
 }
 function parse(diffInput, config = {}) {
     const files = [];
@@ -44853,6 +45926,8 @@ function parse(diffInput, config = {}) {
     let oldLine = null;
     let oldLine2 = null;
     let newLine = null;
+    let oldLinesLeft = null;
+    let newLinesLeft = null;
     let possibleOldName = null;
     let possibleNewName = null;
     const oldFileNameHeader = '--- ';
@@ -44862,23 +45937,21 @@ function parse(diffInput, config = {}) {
     const newMode = /^new mode (\d{6})/;
     const deletedFileMode = /^deleted file mode (\d{6})/;
     const newFileMode = /^new file mode (\d{6})/;
-    const copyFrom = /^copy from "?(.+)"?/;
-    const copyTo = /^copy to "?(.+)"?/;
-    const renameFrom = /^rename from "?(.+)"?/;
-    const renameTo = /^rename to "?(.+)"?/;
+    const copyFrom = /^copy from (.+)/;
+    const copyTo = /^copy to (.+)/;
+    const renameFrom = /^rename from (.+)/;
+    const renameTo = /^rename to (.+)/;
     const similarityIndex = /^similarity index (\d+)%/;
     const dissimilarityIndex = /^dissimilarity index (\d+)%/;
     const index = /^index ([\da-z]+)\.\.([\da-z]+)\s*(\d{6})?/;
-    const binaryFiles = /^Binary files (.*) and (.*) differ/;
     const binaryDiff = /^GIT binary patch/;
     const combinedIndex = /^index ([\da-z]+),([\da-z]+)\.\.([\da-z]+)/;
     const combinedMode = /^mode (\d{6}),(\d{6})\.\.(\d{6})/;
     const combinedNewFile = /^new file mode (\d{6})/;
     const combinedDeletedFile = /^deleted file mode (\d{6}),(\d{6})/;
-    const diffLines = diffInput
-        .replace(/\\ No newline at end of file/g, '')
-        .replace(/\r\n?/g, '\n')
-        .split('\n');
+    const { rawLines, diffLines } = splitDiffLines(diffInput);
+    const isFormatPatch = formatPatchEnvelope.test(diffLines[0]);
+    let inPatchSignature = false;
     function saveBlock() {
         if (currentBlock !== null && currentFile !== null) {
             currentFile.blocks.push(currentBlock);
@@ -44914,10 +45987,16 @@ function parse(diffInput, config = {}) {
         saveBlock();
         let values;
         if (currentFile !== null) {
-            if ((values = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@.*/.exec(line))) {
+            oldLinesLeft = null;
+            newLinesLeft = null;
+            if ((values = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*/.exec(line))) {
                 currentFile.isCombined = false;
                 oldLine = parseInt(values[1], 10);
-                newLine = parseInt(values[2], 10);
+                newLine = parseInt(values[3], 10);
+                if (isFormatPatch) {
+                    oldLinesLeft = values[2] === undefined ? 1 : parseInt(values[2], 10);
+                    newLinesLeft = values[4] === undefined ? 1 : parseInt(values[4], 10);
+                }
             }
             else if ((values = /^@@@ -(\d+)(?:,\d+)? -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@@.*/.exec(line))) {
                 currentFile.isCombined = true;
@@ -44950,13 +46029,21 @@ function parse(diffInput, config = {}) {
         };
         const addedPrefixes = currentFile.isCombined ? ['+ ', ' +', '++'] : ['+'];
         const deletedPrefixes = currentFile.isCombined ? ['- ', ' -', '--'] : ['-'];
-        if (startsWithAny(line, addedPrefixes)) {
+        const isAdded = startsWithAny(line, addedPrefixes);
+        const isDeleted = !isAdded && startsWithAny(line, deletedPrefixes);
+        if (oldLinesLeft !== null && newLinesLeft !== null) {
+            if (!isAdded)
+                oldLinesLeft--;
+            if (!isDeleted)
+                newLinesLeft--;
+        }
+        if (isAdded) {
             currentFile.addedLines++;
             currentLine.type = LineType.INSERT;
             currentLine.oldNumber = undefined;
             currentLine.newNumber = newLine++;
         }
-        else if (startsWithAny(line, deletedPrefixes)) {
+        else if (isDeleted) {
             currentFile.deletedLines++;
             currentLine.type = LineType.DELETE;
             currentLine.oldNumber = oldLine++;
@@ -44969,22 +46056,50 @@ function parse(diffInput, config = {}) {
         }
         currentBlock.lines.push(currentLine);
     }
-    function existHunkHeader(line, lineIdx) {
-        let idx = lineIdx;
+    let hunkHeaderScan = { from: -1, until: -1, found: false };
+    function existHunkHeader(lineIdx) {
+        if (lineIdx >= hunkHeaderScan.from && lineIdx < hunkHeaderScan.until)
+            return hunkHeaderScan.found;
+        let idx = lineIdx + 1;
+        let found = false;
         while (idx < diffLines.length - 3) {
-            if (line.startsWith('diff')) {
-                return false;
+            if (isGitFileHeader(diffLines[idx])) {
+                break;
             }
             if (diffLines[idx].startsWith(oldFileNameHeader) &&
                 diffLines[idx + 1].startsWith(newFileNameHeader) &&
                 diffLines[idx + 2].startsWith(hunkHeaderPrefix)) {
-                return true;
+                found = true;
+                break;
             }
             idx++;
         }
-        return false;
+        hunkHeaderScan = { from: lineIdx, until: idx, found };
+        return found;
     }
     diffLines.forEach((line, lineIndex) => {
+        if (isFormatPatch && formatPatchEnvelope.test(line)) {
+            saveBlock();
+            saveFile();
+            inPatchSignature = false;
+            return;
+        }
+        if (inPatchSignature)
+            return;
+        if (isFormatPatch &&
+            line === '-- ' &&
+            (currentFile === null || currentFile === void 0 ? void 0 : currentFile.isGitDiff) &&
+            (!currentBlock || (oldLinesLeft === 0 && newLinesLeft === 0))) {
+            inPatchSignature = true;
+            return;
+        }
+        if (line.startsWith('\\ ')) {
+            const lines = currentBlock === null || currentBlock === void 0 ? void 0 : currentBlock.lines;
+            const previous = lines === null || lines === void 0 ? void 0 : lines[lines.length - 1];
+            if (previous && previous.content === rawLines[lineIndex - 1])
+                previous.noNewline = line;
+            return;
+        }
         if (!line || line.startsWith('*')) {
             return;
         }
@@ -44992,12 +46107,11 @@ function parse(diffInput, config = {}) {
         const prevLine = diffLines[lineIndex - 1];
         const nxtLine = diffLines[lineIndex + 1];
         const afterNxtLine = diffLines[lineIndex + 2];
-        if (line.startsWith('diff --git') || line.startsWith('diff --combined')) {
+        if (isGitFileHeader(line)) {
             startFile();
-            const gitDiffStart = /^diff --git "?([a-ciow]\/.+)"? "?([a-ciow]\/.+)"?/;
-            if ((values = gitDiffStart.exec(line))) {
-                possibleOldName = getFilename(values[1], undefined, config.dstPrefix);
-                possibleNewName = getFilename(values[2], undefined, config.srcPrefix);
+            if ((values = splitGitDiffStart(line))) {
+                possibleOldName = getFilename(values[0], config.srcPrefix);
+                possibleNewName = getFilename(values[1], config.dstPrefix);
             }
             if (currentFile === null) {
                 throw new Error('Where is my file !!!');
@@ -45007,15 +46121,19 @@ function parse(diffInput, config = {}) {
         }
         if (line.startsWith('Binary files') && !(currentFile === null || currentFile === void 0 ? void 0 : currentFile.isGitDiff)) {
             startFile();
-            const unixDiffBinaryStart = /^Binary files "?([a-ciow]\/.+)"? and "?([a-ciow]\/.+)"? differ/;
-            if ((values = unixDiffBinaryStart.exec(line))) {
-                possibleOldName = getFilename(values[1], undefined, config.dstPrefix);
-                possibleNewName = getFilename(values[2], undefined, config.srcPrefix);
+            if ((values = splitBinaryFiles(line, true))) {
+                possibleOldName = getFilename(values[0], config.srcPrefix);
+                possibleNewName = getFilename(values[1], config.dstPrefix);
+            }
+            else if ((values = splitUnixBinaryFilenames(line))) {
+                possibleOldName = getFilename(values[0], config.srcPrefix);
+                possibleNewName = getFilename(values[1], config.dstPrefix);
             }
             if (currentFile === null) {
                 throw new Error('Where is my file !!!');
             }
             currentFile.isBinary = true;
+            startBlock('Binary file');
             return;
         }
         if (!currentFile ||
@@ -45039,7 +46157,7 @@ function parse(diffInput, config = {}) {
             currentFile.blocks = [];
             currentBlock = null;
             const message = typeof config.diffTooBigMessage === 'function'
-                ? config.diffTooBigMessage(files.length)
+                ? config.diffTooBigMessage(files.length, currentFile)
                 : 'Diff too big to be displayed';
             startBlock(message);
             return;
@@ -45049,7 +46167,7 @@ function parse(diffInput, config = {}) {
             if (currentFile &&
                 !currentFile.oldName &&
                 line.startsWith('--- ') &&
-                (values = getSrcFilename(line, config.srcPrefix))) {
+                (values = getHeaderFilename(line, currentFile.isGitDiff, config.srcPrefix))) {
                 currentFile.oldName = values;
                 currentFile.language = getExtension(currentFile.oldName, currentFile.language);
                 return;
@@ -45057,7 +46175,7 @@ function parse(diffInput, config = {}) {
             if (currentFile &&
                 !currentFile.newName &&
                 line.startsWith('+++ ') &&
-                (values = getDstFilename(line, config.dstPrefix))) {
+                (values = getHeaderFilename(line, currentFile.isGitDiff, config.dstPrefix))) {
                 currentFile.newName = values;
                 currentFile.language = getExtension(currentFile.newName, currentFile.language);
                 return;
@@ -45070,10 +46188,9 @@ function parse(diffInput, config = {}) {
             return;
         }
         if (currentBlock && (line.startsWith('+') || line.startsWith('-') || line.startsWith(' '))) {
-            createLine(line);
+            createLine(rawLines[lineIndex]);
             return;
         }
-        const doesNotExistHunkHeader = !existHunkHeader(line, lineIndex);
         if (currentFile === null) {
             throw new Error('Where is my file !!!');
         }
@@ -45092,33 +46209,33 @@ function parse(diffInput, config = {}) {
             currentFile.isNew = true;
         }
         else if ((values = copyFrom.exec(line))) {
-            if (doesNotExistHunkHeader) {
-                currentFile.oldName = values[1];
+            if (!existHunkHeader(lineIndex)) {
+                currentFile.oldName = unquoteFilename(values[1]);
             }
             currentFile.isCopy = true;
         }
         else if ((values = copyTo.exec(line))) {
-            if (doesNotExistHunkHeader) {
-                currentFile.newName = values[1];
+            if (!existHunkHeader(lineIndex)) {
+                currentFile.newName = unquoteFilename(values[1]);
             }
             currentFile.isCopy = true;
         }
         else if ((values = renameFrom.exec(line))) {
-            if (doesNotExistHunkHeader) {
-                currentFile.oldName = values[1];
+            if (!existHunkHeader(lineIndex)) {
+                currentFile.oldName = unquoteFilename(values[1]);
             }
             currentFile.isRename = true;
         }
         else if ((values = renameTo.exec(line))) {
-            if (doesNotExistHunkHeader) {
-                currentFile.newName = values[1];
+            if (!existHunkHeader(lineIndex)) {
+                currentFile.newName = unquoteFilename(values[1]);
             }
             currentFile.isRename = true;
         }
-        else if ((values = binaryFiles.exec(line))) {
+        else if ((values = splitBinaryFiles(line, false))) {
             currentFile.isBinary = true;
-            currentFile.oldName = getFilename(values[1], undefined, config.srcPrefix);
-            currentFile.newName = getFilename(values[2], undefined, config.dstPrefix);
+            currentFile.oldName = getFilename(values[0], config.srcPrefix);
+            currentFile.newName = getFilename(values[1], config.dstPrefix);
             startBlock('Binary file');
         }
         else if (binaryDiff.test(line)) {
@@ -45457,6 +46574,28 @@ function diffWordsWithSpace(oldStr, newStr, options) {
     return wordsWithSpaceDiff.diff(oldStr, newStr, options);
 }
 
+function unifyPath(path) {
+    return path ? path.replace(/\\/g, '/') : path;
+}
+function hashCode(text) {
+    let i, chr, len;
+    let hash = 0;
+    for (i = 0, len = text.length; i < len; i++) {
+        chr = text.charCodeAt(i);
+        hash = (hash << 5) - hash + chr;
+        hash |= 0;
+    }
+    return hash;
+}
+function max(arr) {
+    const length = arr.length;
+    let max = -Infinity;
+    for (let i = 0; i < length; i++) {
+        max = Math.max(max, arr[i]);
+    }
+    return max;
+}
+
 function levenshtein(a, b) {
     if (a.length === 0) {
         return b.length;
@@ -45553,20 +46692,24 @@ const defaultRenderConfig = {
     matching: LineMatchingType.NONE,
     matchWordsThreshold: 0.25,
     maxLineLengthHighlight: 10000,
+    maxEditLengthHighlight: 1000,
+    highlightBudget: undefined,
     diffStyle: DiffStyleType.WORD,
     colorScheme: ColorSchemeType.LIGHT,
+    wrapLines: false,
+    showInvisibles: false,
 };
 const separator = '/';
 const distance = newDistanceFn((change) => change.value);
 const matcher = newMatcherFn(distance);
 function isDevNullName(name) {
-    return name.indexOf('dev/null') !== -1;
+    return name === '/dev/null' || name === 'dev/null';
 }
 function removeInsElements(line) {
-    return line.replace(/(<ins[^>]*>((.|\n)*?)<\/ins>)/g, '');
+    return line.replace(/(<ins[^>]*>([\s\S]*?)<\/ins>)/g, '');
 }
 function removeDelElements(line) {
-    return line.replace(/(<del[^>]*>((.|\n)*?)<\/del>)/g, '');
+    return line.replace(/(<del[^>]*>([\s\S]*?)<\/del>)/g, '');
 }
 function toCSSClass(lineType) {
     switch (lineType) {
@@ -45592,15 +46735,40 @@ function colorSchemeToCss(colorScheme) {
 function prefixLength(isCombined) {
     return isCombined ? 2 : 1;
 }
+const htmlEntities = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#x27;',
+    '/': '&#x2F;',
+};
+const htmlSpecialCharacter = /[&<>"'/]/;
+const htmlSpecialCharacters = /[&<>"'/]/g;
 function escapeForHtml(str) {
-    return str
-        .slice(0)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#x27;')
-        .replace(/\//g, '&#x2F;');
+    return htmlSpecialCharacter.test(str)
+        ? str.replace(htmlSpecialCharacters, character => htmlEntities[character])
+        : str;
+}
+const invisibleCharacters = /[\u0000-\u0008\u000a-\u001f\u007f]/g;
+const controlPicturesStart = 0x2400;
+const deletePicture = '\u2421';
+function markInvisibles(content) {
+    return content.replace(invisibleCharacters, character => {
+        const code = character.charCodeAt(0);
+        const picture = code === 0x7f ? deletePicture : String.fromCharCode(controlPicturesStart + code);
+        return `<span class="d2h-invisible">${picture}</span>`;
+    });
+}
+function renderLineContent(content, showInvisibles) {
+    if (showInvisibles)
+        return markInvisibles(content);
+    if (!content.includes('\r'))
+        return content;
+    return content.replace(/\r/g, '').replace(/<(ins|del)[^>]*><\/\1>/g, '');
+}
+function prepareNoNewlineMarker(marker) {
+    return Object.assign(Object.assign({}, deconstructLine(marker, false)), { type: CSSLineClass.CONTEXT });
 }
 function deconstructLine(line, isCombined, escape = true) {
     const indexToSplit = prefixLength(isCombined);
@@ -45685,39 +46853,90 @@ function getFileIcon(file) {
     }
     return templateName;
 }
-function diffHighlight(diffLine1, diffLine2, isCombined, config = {}) {
-    const { matching, maxLineLengthHighlight, matchWordsThreshold, diffStyle } = Object.assign(Object.assign({}, defaultRenderConfig), config);
+const minimumHighlightBudget = 1e7;
+const highlightBudgetPerCharacter = 100;
+function newHighlightBudget(diffFiles, config = {}) {
+    if (config.highlightBudget !== undefined)
+        return { remaining: config.highlightBudget };
+    let characters = 0;
+    diffFiles.forEach(file => file.blocks.forEach(block => block.lines.forEach(line => (characters += line.content.length + 1))));
+    return { remaining: Math.max(minimumHighlightBudget, highlightBudgetPerCharacter * characters) };
+}
+function unhighlightedLines(line1, line2) {
+    return {
+        oldLine: {
+            prefix: line1.prefix,
+            content: escapeForHtml(line1.content),
+        },
+        newLine: {
+            prefix: line2.prefix,
+            content: escapeForHtml(line2.content),
+        },
+    };
+}
+function changesWithin(content1, content2, diffStyle, maxEditLength, budget) {
+    const options = { maxEditLength };
+    const diff = diffStyle === 'char'
+        ? diffChars(content1, content2, options)
+        : diffWordsWithSpace(content1, content2, options);
+    if (diff === undefined) {
+        budget.remaining -= (content1.length + content2.length) * maxEditLength;
+        return undefined;
+    }
+    let tokens = 0;
+    let changedTokens = 0;
+    diff.forEach(part => {
+        var _a;
+        const count = (_a = part.count) !== null && _a !== void 0 ? _a : 0;
+        tokens += part.added || part.removed ? count : 2 * count;
+        if (part.added || part.removed)
+            changedTokens += count;
+    });
+    budget.remaining -= tokens * changedTokens;
+    return diff;
+}
+const maxWordMatchComparisons = 2500;
+const totalLength = (parts) => parts.reduce((length, part) => length + part.value.length, 0);
+function matchChangedWords(diff, matchWordsThreshold, budget) {
+    const removed = diff.filter(element => element.removed);
+    const added = diff.filter(element => element.added);
+    const cost = 2 * totalLength(added) * totalLength(removed);
+    const tooManyWords = Number.isFinite(budget.remaining) && added.length * removed.length > maxWordMatchComparisons;
+    if (tooManyWords || cost > budget.remaining)
+        return [];
+    budget.remaining -= cost;
+    const changedWords = [];
+    matcher(added, removed).forEach(chunk => {
+        if (chunk[0].length === 1 && chunk[1].length === 1) {
+            const dist = distance(chunk[0][0], chunk[1][0]);
+            if (dist < matchWordsThreshold) {
+                changedWords.push(chunk[0][0]);
+                changedWords.push(chunk[1][0]);
+            }
+        }
+    });
+    return changedWords;
+}
+function blockHeaderHtml(header, config, file, fileIndex = 0) {
+    if ((file === null || file === void 0 ? void 0 : file.isTooBig) && typeof config.diffTooBigMessage === 'function')
+        return config.diffTooBigMessage(fileIndex, file);
+    return escapeForHtml(header);
+}
+function diffHighlight(diffLine1, diffLine2, isCombined, config = {}, budget = { remaining: Infinity }) {
+    const { matching, maxLineLengthHighlight, maxEditLengthHighlight, matchWordsThreshold, diffStyle } = Object.assign(Object.assign({}, defaultRenderConfig), config);
     const line1 = deconstructLine(diffLine1, isCombined, false);
     const line2 = deconstructLine(diffLine2, isCombined, false);
-    if (line1.content.length > maxLineLengthHighlight || line2.content.length > maxLineLengthHighlight) {
-        return {
-            oldLine: {
-                prefix: line1.prefix,
-                content: escapeForHtml(line1.content),
-            },
-            newLine: {
-                prefix: line2.prefix,
-                content: escapeForHtml(line2.content),
-            },
-        };
+    if (line1.content.length > maxLineLengthHighlight ||
+        line2.content.length > maxLineLengthHighlight ||
+        budget.remaining <= 0) {
+        return unhighlightedLines(line1, line2);
     }
-    const diff = diffStyle === 'char'
-        ? diffChars(line1.content, line2.content)
-        : diffWordsWithSpace(line1.content, line2.content);
+    const diff = changesWithin(line1.content, line2.content, diffStyle, maxEditLengthHighlight, budget);
+    if (diff === undefined)
+        return unhighlightedLines(line1, line2);
     const changedWords = [];
     if (diffStyle === 'word' && matching === 'words') {
-        const removed = diff.filter(element => element.removed);
-        const added = diff.filter(element => element.added);
-        const chunks = matcher(added, removed);
-        chunks.forEach(chunk => {
-            if (chunk[0].length === 1 && chunk[1].length === 1) {
-                const dist = distance(chunk[0][0], chunk[1][0]);
-                if (dist < matchWordsThreshold) {
-                    changedWords.push(chunk[0][0]);
-                    changedWords.push(chunk[1][0]);
-                }
-            }
-        });
+        changedWords.push(...matchChangedWords(diff, matchWordsThreshold, budget));
     }
     const highlightedLine = diff.reduce((highlightedLine, part) => {
         const elemType = part.added ? 'ins' : part.removed ? 'del' : null;
@@ -45777,15 +46996,17 @@ const iconsBaseTemplatesPath$1 = 'icon';
 const tagsBaseTemplatesPath$1 = 'tag';
 class LineByLineRenderer {
     constructor(hoganUtils, config = {}) {
+        this.highlightBudget = { remaining: Infinity };
         this.hoganUtils = hoganUtils;
         this.config = Object.assign(Object.assign({}, defaultLineByLineRendererConfig), config);
     }
     render(diffFiles) {
+        this.highlightBudget = newHighlightBudget(diffFiles, this.config);
         const diffsHtml = diffFiles
-            .map(file => {
+            .map((file, fileIndex) => {
             let diffs;
             if (file.blocks.length) {
-                diffs = this.generateFileHtml(file);
+                diffs = this.generateFileHtml(file, fileIndex);
             }
             else {
                 diffs = this.generateEmptyDiff();
@@ -45793,6 +47014,7 @@ class LineByLineRenderer {
             return this.makeFileDiffHtml(file, diffs);
         })
             .join('\n');
+        this.highlightBudget = { remaining: Infinity };
         return this.hoganUtils.render(genericTemplatesPath$1, 'wrapper', {
             colorScheme: colorSchemeToCss(this.config.colorScheme),
             content: diffsHtml,
@@ -45805,17 +47027,12 @@ class LineByLineRenderer {
         const filePathTemplate = this.hoganUtils.template(genericTemplatesPath$1, 'file-path');
         const fileIconTemplate = this.hoganUtils.template(iconsBaseTemplatesPath$1, 'file');
         const fileTagTemplate = this.hoganUtils.template(tagsBaseTemplatesPath$1, getFileIcon(file));
-        return fileDiffTemplate.render({
-            file: file,
-            fileHtmlId: getHtmlId(file),
-            diffs: diffs,
-            filePath: filePathTemplate.render({
+        return fileDiffTemplate.render(Object.assign(Object.assign({ file: file, fileHtmlId: getHtmlId(file), diffs: diffs }, (this.config.wrapLines === true ? { wrapLines: true } : {})), { filePath: filePathTemplate.render({
                 fileDiffName: filenameDiff(file),
             }, {
                 fileIcon: fileIconTemplate,
                 fileTag: fileTagTemplate,
-            }),
-        });
+            }) }));
     }
     generateEmptyDiff() {
         return this.hoganUtils.render(genericTemplatesPath$1, 'empty-diff', {
@@ -45823,13 +47040,13 @@ class LineByLineRenderer {
             CSSLineClass: CSSLineClass,
         });
     }
-    generateFileHtml(file) {
+    generateFileHtml(file, fileIndex = 0) {
         const matcher = newMatcherFn(newDistanceFn((e) => deconstructLine(e.content, file.isCombined).content));
         return file.blocks
             .map(block => {
             let lines = this.hoganUtils.render(genericTemplatesPath$1, 'block-header', {
                 CSSLineClass: CSSLineClass,
-                blockHeader: file.isTooBig ? block.header : escapeForHtml(block.header),
+                blockHeader: blockHeaderHtml(block.header, this.config, file, fileIndex),
                 lineClass: 'd2h-code-linenumber',
                 contentClass: 'd2h-code-line',
             });
@@ -45851,6 +47068,7 @@ class LineByLineRenderer {
                             oldNumber: line.oldNumber,
                             newNumber: line.newNumber,
                         });
+                        lines += this.generateNoNewlineHtml(file, line.noNewline);
                     });
                 }
                 else if (oldLines.length || newLines.length) {
@@ -45893,8 +47111,6 @@ class LineByLineRenderer {
         }
         if (oldLines.length || newLines.length) {
             blockLinesGroups.push([[], oldLines, newLines]);
-            oldLines = [];
-            newLines = [];
         }
         return blockLinesGroups;
     }
@@ -45916,7 +47132,7 @@ class LineByLineRenderer {
             const oldLine = oldLines[i];
             const newLine = newLines[i];
             const diff = oldLine !== undefined && newLine !== undefined
-                ? diffHighlight(oldLine.content, newLine.content, isCombined, this.config)
+                ? diffHighlight(oldLine.content, newLine.content, isCombined, this.config, this.highlightBudget)
                 : undefined;
             const preparedOldLine = oldLine !== undefined && oldLine.oldNumber !== undefined
                 ? Object.assign(Object.assign({}, (diff !== undefined
@@ -45935,10 +47151,13 @@ class LineByLineRenderer {
                     }
                     : Object.assign(Object.assign({}, deconstructLine(newLine.content, isCombined)), { type: toCSSClass(newLine.type) }))), { oldNumber: newLine.oldNumber, newNumber: newLine.newNumber }) : undefined;
             const { left, right } = this.generateLineHtml(file, preparedOldLine, preparedNewLine);
-            fileHtml.left += left;
-            fileHtml.right += right;
+            fileHtml.left += left + this.generateNoNewlineHtml(file, oldLine === null || oldLine === void 0 ? void 0 : oldLine.noNewline);
+            fileHtml.right += right + this.generateNoNewlineHtml(file, newLine === null || newLine === void 0 ? void 0 : newLine.noNewline);
         }
         return fileHtml;
+    }
+    generateNoNewlineHtml(file, marker) {
+        return marker === undefined ? '' : this.generateSingleLineHtml(file, prepareNoNewlineMarker(marker));
     }
     generateLineHtml(file, oldLine, newLine) {
         return {
@@ -45957,8 +47176,8 @@ class LineByLineRenderer {
             type: line.type,
             lineClass: 'd2h-code-linenumber',
             contentClass: 'd2h-code-line',
-            prefix: line.prefix === ' ' ? '&nbsp;' : line.prefix,
-            content: line.content,
+            prefix: line.prefix === ' ' ? '&nbsp;' : escapeForHtml(line.prefix),
+            content: renderLineContent(line.content, this.config.showInvisibles),
             lineNumber: lineNumberHtml,
             line,
             file,
@@ -45973,15 +47192,17 @@ const iconsBaseTemplatesPath = 'icon';
 const tagsBaseTemplatesPath = 'tag';
 class SideBySideRenderer {
     constructor(hoganUtils, config = {}) {
+        this.highlightBudget = { remaining: Infinity };
         this.hoganUtils = hoganUtils;
         this.config = Object.assign(Object.assign({}, defaultSideBySideRendererConfig), config);
     }
     render(diffFiles) {
+        this.highlightBudget = newHighlightBudget(diffFiles, this.config);
         const diffsHtml = diffFiles
-            .map(file => {
+            .map((file, fileIndex) => {
             let diffs;
             if (file.blocks.length) {
-                diffs = this.generateFileHtml(file);
+                diffs = this.generateFileHtml(file, fileIndex);
             }
             else {
                 diffs = this.generateEmptyDiff();
@@ -45989,6 +47210,7 @@ class SideBySideRenderer {
             return this.makeFileDiffHtml(file, diffs);
         })
             .join('\n');
+        this.highlightBudget = { remaining: Infinity };
         return this.hoganUtils.render(genericTemplatesPath, 'wrapper', {
             colorScheme: colorSchemeToCss(this.config.colorScheme),
             content: diffsHtml,
@@ -45997,7 +47219,7 @@ class SideBySideRenderer {
     makeFileDiffHtml(file, diffs) {
         if (this.config.renderNothingWhenEmpty && Array.isArray(file.blocks) && file.blocks.length === 0)
             return '';
-        const fileDiffTemplate = this.hoganUtils.template(baseTemplatesPath, 'file-diff');
+        const fileDiffTemplate = this.hoganUtils.template(baseTemplatesPath, this.config.wrapLines === true ? 'wrapped-file-diff' : 'file-diff');
         const filePathTemplate = this.hoganUtils.template(genericTemplatesPath, 'file-path');
         const fileIconTemplate = this.hoganUtils.template(iconsBaseTemplatesPath, 'file');
         const fileTagTemplate = this.hoganUtils.template(tagsBaseTemplatesPath, getFileIcon(file));
@@ -46014,6 +47236,9 @@ class SideBySideRenderer {
         });
     }
     generateEmptyDiff() {
+        if (this.config.wrapLines === true) {
+            return { left: this.generateWrappedInfoHtml('File without changes'), right: '' };
+        }
         return {
             right: '',
             left: this.hoganUtils.render(genericTemplatesPath, 'empty-diff', {
@@ -46022,13 +47247,13 @@ class SideBySideRenderer {
             }),
         };
     }
-    generateFileHtml(file) {
+    generateFileHtml(file, fileIndex = 0) {
         const matcher = newMatcherFn(newDistanceFn((e) => deconstructLine(e.content, file.isCombined).content));
         return file.blocks
             .map(block => {
             const fileHtml = {
-                left: this.makeHeaderHtml(block.header, file),
-                right: this.makeHeaderHtml(''),
+                left: this.makeHeaderHtml(block.header, file, fileIndex),
+                right: this.config.wrapLines === true ? '' : this.makeHeaderHtml(''),
             };
             this.applyLineGroupping(block).forEach(([contextLines, oldLines, newLines]) => {
                 if (oldLines.length && newLines.length && !contextLines.length) {
@@ -46054,6 +47279,7 @@ class SideBySideRenderer {
                         });
                         fileHtml.left += left;
                         fileHtml.right += right;
+                        this.appendNoNewlineHtml(fileHtml, line.noNewline, line.noNewline);
                     });
                 }
                 else if (oldLines.length || newLines.length) {
@@ -46098,8 +47324,6 @@ class SideBySideRenderer {
         }
         if (oldLines.length || newLines.length) {
             blockLinesGroups.push([[], oldLines, newLines]);
-            oldLines = [];
-            newLines = [];
         }
         return blockLinesGroups;
     }
@@ -46111,10 +47335,13 @@ class SideBySideRenderer {
             (this.config.matching === 'lines' || this.config.matching === 'words');
         return doMatching ? matcher(oldLines, newLines) : [[oldLines, newLines]];
     }
-    makeHeaderHtml(blockHeader, file) {
+    makeHeaderHtml(blockHeader, file, fileIndex = 0) {
+        const content = blockHeaderHtml(blockHeader, this.config, file, fileIndex);
+        if (this.config.wrapLines === true)
+            return this.generateWrappedInfoHtml(content);
         return this.hoganUtils.render(genericTemplatesPath, 'block-header', {
             CSSLineClass: CSSLineClass,
-            blockHeader: (file === null || file === void 0 ? void 0 : file.isTooBig) ? blockHeader : escapeForHtml(blockHeader),
+            blockHeader: content,
             lineClass: 'd2h-code-side-linenumber',
             contentClass: 'd2h-code-side-line',
         });
@@ -46129,7 +47356,7 @@ class SideBySideRenderer {
             const oldLine = oldLines[i];
             const newLine = newLines[i];
             const diff = oldLine !== undefined && newLine !== undefined
-                ? diffHighlight(oldLine.content, newLine.content, isCombined, this.config)
+                ? diffHighlight(oldLine.content, newLine.content, isCombined, this.config, this.highlightBudget)
                 : undefined;
             const preparedOldLine = oldLine !== undefined && oldLine.oldNumber !== undefined
                 ? Object.assign(Object.assign({}, (diff !== undefined
@@ -46150,26 +47377,49 @@ class SideBySideRenderer {
             const { left, right } = this.generateLineHtml(preparedOldLine, preparedNewLine);
             fileHtml.left += left;
             fileHtml.right += right;
+            this.appendNoNewlineHtml(fileHtml, oldLine === null || oldLine === void 0 ? void 0 : oldLine.noNewline, newLine === null || newLine === void 0 ? void 0 : newLine.noNewline);
         }
         return fileHtml;
     }
+    appendNoNewlineHtml(fileHtml, oldMarker, newMarker) {
+        if (oldMarker === undefined && newMarker === undefined)
+            return;
+        const { left, right } = this.generateLineHtml(oldMarker === undefined ? undefined : prepareNoNewlineMarker(oldMarker), newMarker === undefined ? undefined : prepareNoNewlineMarker(newMarker));
+        fileHtml.left += left;
+        fileHtml.right += right;
+    }
     generateLineHtml(oldLine, newLine) {
+        if (this.config.wrapLines === true)
+            return { left: this.generateWrappedLineHtml(oldLine, newLine), right: '' };
         return {
             left: this.generateSingleHtml(oldLine),
             right: this.generateSingleHtml(newLine),
         };
     }
     generateSingleHtml(line) {
+        return this.hoganUtils.render(genericTemplatesPath, 'line', this.lineTemplateData(line));
+    }
+    generateWrappedLineHtml(oldLine, newLine) {
+        return this.hoganUtils.render(baseTemplatesPath, 'wrapped-line', {
+            sides: [this.lineTemplateData(oldLine), this.lineTemplateData(newLine)],
+        });
+    }
+    generateWrappedInfoHtml(content) {
+        return this.hoganUtils.render(baseTemplatesPath, 'wrapped-info', { content });
+    }
+    lineTemplateData(line) {
+        var _a;
         const lineClass = 'd2h-code-side-linenumber';
         const contentClass = 'd2h-code-side-line';
-        return this.hoganUtils.render(genericTemplatesPath, 'line', {
+        const lineNumber = (_a = line === null || line === void 0 ? void 0 : line.number) !== null && _a !== void 0 ? _a : undefined;
+        return {
             type: (line === null || line === void 0 ? void 0 : line.type) || `${CSSLineClass.CONTEXT} d2h-emptyplaceholder`,
             lineClass: line !== undefined ? lineClass : `${lineClass} d2h-code-side-emptyplaceholder`,
             contentClass: line !== undefined ? contentClass : `${contentClass} d2h-code-side-emptyplaceholder`,
-            prefix: (line === null || line === void 0 ? void 0 : line.prefix) === ' ' ? '&nbsp;' : line === null || line === void 0 ? void 0 : line.prefix,
-            content: line === null || line === void 0 ? void 0 : line.content,
-            lineNumber: line === null || line === void 0 ? void 0 : line.number,
-        });
+            prefix: (line === null || line === void 0 ? void 0 : line.prefix) === ' ' ? '&nbsp;' : line && escapeForHtml(line.prefix),
+            content: line !== undefined ? renderLineContent(line.content, this.config.showInvisibles) : undefined,
+            lineNumber: lineNumber === undefined ? undefined : escapeForHtml(String(lineNumber)),
+        };
     }
 }
 
@@ -46989,19 +48239,130 @@ function requireHogan () {
 }
 
 var hoganExports = requireHogan();
+var Hogan = /*@__PURE__*/getDefaultExportFromCjs(hoganExports);
+
+const lambdaFound = new Error('A template value is a function, which Hogan renders as a lambda');
+function notLambda(value) {
+    if (typeof value === 'function')
+        throw lambdaFound;
+    return value;
+}
+function findInScope(key, scope) {
+    return scope !== null && typeof scope === 'object' ? scope[key] : undefined;
+}
+function find(scopes, key) {
+    for (let i = scopes.length - 1; i >= 0; i--) {
+        const value = findInScope(key, scopes[i]);
+        if (value !== undefined)
+            return notLambda(value);
+    }
+    return '';
+}
+function findDotted(scopes, names) {
+    let value = find(scopes, names[0]);
+    for (let i = 1; i < names.length; i++) {
+        const next = findInScope(names[i], value);
+        value = next === undefined ? '' : notLambda(next);
+    }
+    return value;
+}
+function isTruthy(value) {
+    return !(Array.isArray(value) && value.length === 0) && !!value;
+}
+function openSection(value, scopes) {
+    if (!isTruthy(value))
+        return false;
+    scopes.push(typeof value === 'object' ? value : scopes[scopes.length - 1]);
+    return true;
+}
+function sectionItems(scopes) {
+    const tail = scopes[scopes.length - 1];
+    return Array.isArray(tail) ? tail : undefined;
+}
+function text(value) {
+    return String(value === null || value === undefined ? '' : value);
+}
+const hoganEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' };
+const hoganSpecialCharacter = /[&<>"']/;
+const hoganSpecialCharacters = /[&<>"']/g;
+function escape(value) {
+    const str = text(value);
+    return hoganSpecialCharacter.test(str) ? str.replace(hoganSpecialCharacters, char => hoganEntities[char]) : str;
+}
+function renderFunction(render) {
+    return params => {
+        try {
+            return render([params]);
+        }
+        catch (error) {
+            if (error === lambdaFound)
+                return undefined;
+            throw error;
+        }
+    };
+}
 
 const defaultTemplates = {};
-defaultTemplates["file-summary-line"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<li class=\"d2h-file-list-line\">"); t.b("\n" + i); t.b("    <span class=\"d2h-file-name-wrapper\">"); t.b("\n" + i); t.b(t.rp("<fileIcon0", c, p, "      ")); t.b("      <a href=\"#"); t.b(t.v(t.f("fileHtmlId", c, p, 0))); t.b("\" class=\"d2h-file-name\">"); t.b(t.v(t.f("fileName", c, p, 0))); t.b("</a>"); t.b("\n" + i); t.b("      <span class=\"d2h-file-stats\">"); t.b("\n" + i); t.b("          <span class=\"d2h-lines-added\">"); t.b(t.v(t.f("addedLines", c, p, 0))); t.b("</span>"); t.b("\n" + i); t.b("          <span class=\"d2h-lines-deleted\">"); t.b(t.v(t.f("deletedLines", c, p, 0))); t.b("</span>"); t.b("\n" + i); t.b("      </span>"); t.b("\n" + i); t.b("    </span>"); t.b("\n" + i); t.b("</li>"); return t.fl(); }, partials: { "<fileIcon0": { name: "fileIcon", partials: {}, subs: {} } }, subs: {} });
-defaultTemplates["file-summary-wrapper"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div class=\"d2h-file-list-wrapper "); t.b(t.v(t.f("colorScheme", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    <div class=\"d2h-file-list-header\">"); t.b("\n" + i); t.b("        <span class=\"d2h-file-list-title\">Files changed ("); t.b(t.v(t.f("filesNumber", c, p, 0))); t.b(")</span>"); t.b("\n" + i); t.b("        <a class=\"d2h-file-switch d2h-hide\">hide</a>"); t.b("\n" + i); t.b("        <a class=\"d2h-file-switch d2h-show\">show</a>"); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("    <ol class=\"d2h-file-list\">"); t.b("\n" + i); t.b("    "); t.b(t.t(t.f("files", c, p, 0))); t.b("\n" + i); t.b("    </ol>"); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["generic-block-header"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.f("lineClass", c, p, 0))); t.b(" "); t.b(t.v(t.d("CSSLineClass.INFO", c, p, 0))); t.b("\"></td>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.d("CSSLineClass.INFO", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("        <div class=\""); t.b(t.v(t.f("contentClass", c, p, 0))); t.b("\">"); if (t.s(t.f("blockHeader", c, p, 1), c, p, 0, 156, 173, "{{ }}")) {
+const renderFunctions = {};
+defaultTemplates["file-summary-line"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<li class=\"d2h-file-list-line\">"); t.b("\n" + i); t.b("    <span class=\"d2h-file-name-wrapper\">"); t.b("\n" + i); t.b(t.rp("<fileIcon0", c, p, "      ")); t.b("      <a href=\"#"); t.b(t.v(t.f("fileHtmlId", c, p, 0))); t.b("\" class=\"d2h-file-name\">"); t.b(t.v(t.f("fileName", c, p, 0))); t.b("</a>"); t.b("\n" + i); t.b("      <span class=\"d2h-file-stats\">"); t.b("\n" + i); t.b("          <span class=\"d2h-lines-added\">"); t.b(t.v(t.f("addedLines", c, p, 0))); t.b("</span>"); t.b("\n" + i); t.b("          <span class=\"d2h-lines-deleted\">"); t.b(t.v(t.f("deletedLines", c, p, 0))); t.b("</span>"); t.b("\n" + i); t.b("      </span>"); t.b("\n" + i); t.b("    </span>"); t.b("\n" + i); t.b("</li>"); return t.fl(); }, partials: { "<fileIcon0": { name: "fileIcon", partials: {}, subs: {} } }, subs: {} });
+defaultTemplates["file-summary-wrapper"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div class=\"d2h-file-list-wrapper "); t.b(t.v(t.f("colorScheme", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    <div class=\"d2h-file-list-header\">"); t.b("\n" + i); t.b("        <span class=\"d2h-file-list-title\">Files changed ("); t.b(t.v(t.f("filesNumber", c, p, 0))); t.b(")</span>"); t.b("\n" + i); t.b("        <a class=\"d2h-file-switch d2h-hide\">hide</a>"); t.b("\n" + i); t.b("        <a class=\"d2h-file-switch d2h-show\">show</a>"); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("    <ol class=\"d2h-file-list\">"); t.b("\n" + i); t.b("    "); t.b(t.t(t.f("files", c, p, 0))); t.b("\n" + i); t.b("    </ol>"); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["file-summary-wrapper"] = renderFunction((c) => {
+    let o = "";
+    o += "<div class=\"d2h-file-list-wrapper ";
+    o += escape(find(c, "colorScheme"));
+    o += "\">\n    <div class=\"d2h-file-list-header\">\n        <span class=\"d2h-file-list-title\">Files changed (";
+    o += escape(find(c, "filesNumber"));
+    o += ")</span>\n        <a class=\"d2h-file-switch d2h-hide\">hide</a>\n        <a class=\"d2h-file-switch d2h-show\">show</a>\n    </div>\n    <ol class=\"d2h-file-list\">\n    ";
+    o += text(find(c, "files"));
+    o += "\n    </ol>\n</div>";
+    return o;
+});
+defaultTemplates["generic-block-header"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.f("lineClass", c, p, 0))); t.b(" "); t.b(t.v(t.d("CSSLineClass.INFO", c, p, 0))); t.b("\"></td>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.d("CSSLineClass.INFO", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("        <div class=\""); t.b(t.v(t.f("contentClass", c, p, 0))); t.b("\">"); if (t.s(t.f("blockHeader", c, p, 1), c, p, 0, 156, 173, "{{ }}")) {
         t.rs(c, p, function (c, p, t) { t.b(t.t(t.f("blockHeader", c, p, 0))); });
         c.pop();
     } if (!t.s(t.f("blockHeader", c, p, 1), c, p, 1, 0, 0, "")) {
         t.b("&nbsp;");
     } t.b("</div>"); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("</tr>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["generic-empty-diff"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.d("CSSLineClass.INFO", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("        <div class=\""); t.b(t.v(t.f("contentClass", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("            File without changes"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("</tr>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["generic-file-path"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-file-name-wrapper\">"); t.b("\n" + i); t.b(t.rp("<fileIcon0", c, p, "    ")); t.b("    <span class=\"d2h-file-name\">"); t.b(t.v(t.f("fileDiffName", c, p, 0))); t.b("</span>"); t.b("\n" + i); t.b(t.rp("<fileTag1", c, p, "    ")); t.b("</span>"); t.b("\n" + i); t.b("<label class=\"d2h-file-collapse\">"); t.b("\n" + i); t.b("    <input class=\"d2h-file-collapse-input\" type=\"checkbox\" name=\"viewed\" value=\"viewed\">"); t.b("\n" + i); t.b("    Viewed"); t.b("\n" + i); t.b("</label>"); return t.fl(); }, partials: { "<fileIcon0": { name: "fileIcon", partials: {}, subs: {} }, "<fileTag1": { name: "fileTag", partials: {}, subs: {} } }, subs: {} });
-defaultTemplates["generic-line"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.f("lineClass", c, p, 0))); t.b(" "); t.b(t.v(t.f("type", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("      "); t.b(t.t(t.f("lineNumber", c, p, 0))); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.f("type", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("        <div class=\""); t.b(t.v(t.f("contentClass", c, p, 0))); t.b("\">"); t.b("\n" + i); if (t.s(t.f("prefix", c, p, 1), c, p, 0, 162, 238, "{{ }}")) {
+renderFunctions["generic-block-header"] = renderFunction((c) => {
+    let o = "";
+    o += "<tr>\n    <td class=\"";
+    o += escape(find(c, "lineClass"));
+    o += " ";
+    o += escape(findDotted(c, ["CSSLineClass", "INFO"]));
+    o += "\"></td>\n    <td class=\"";
+    o += escape(findDotted(c, ["CSSLineClass", "INFO"]));
+    o += "\">\n        <div class=\"";
+    o += escape(find(c, "contentClass"));
+    o += "\">";
+    if (openSection(find(c, "blockHeader"), c)) {
+        const items0 = sectionItems(c);
+        for (let i0 = 0; i0 < (items0 ? items0.length : 1); i0++) {
+            if (items0)
+                c.push(items0[i0]);
+            o += text(find(c, "blockHeader"));
+            if (items0)
+                c.pop();
+        }
+        c.pop();
+    }
+    if (!isTruthy(find(c, "blockHeader"))) {
+        o += "&nbsp;";
+    }
+    o += "</div>\n    </td>\n</tr>";
+    return o;
+});
+defaultTemplates["generic-empty-diff"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.d("CSSLineClass.INFO", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("        <div class=\""); t.b(t.v(t.f("contentClass", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("            File without changes"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("</tr>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["generic-empty-diff"] = renderFunction((c) => {
+    let o = "";
+    o += "<tr>\n    <td class=\"";
+    o += escape(findDotted(c, ["CSSLineClass", "INFO"]));
+    o += "\">\n        <div class=\"";
+    o += escape(find(c, "contentClass"));
+    o += "\">\n            File without changes\n        </div>\n    </td>\n</tr>";
+    return o;
+});
+defaultTemplates["generic-file-path"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-file-name-wrapper\">"); t.b("\n" + i); t.b(t.rp("<fileIcon0", c, p, "    ")); t.b("    <span class=\"d2h-file-name\">"); t.b(t.v(t.f("fileDiffName", c, p, 0))); t.b("</span>"); t.b("\n" + i); t.b(t.rp("<fileTag1", c, p, "    ")); t.b("</span>"); t.b("\n" + i); t.b("<label class=\"d2h-file-collapse\">"); t.b("\n" + i); t.b("    <input class=\"d2h-file-collapse-input\" type=\"checkbox\" name=\"viewed\" value=\"viewed\">"); t.b("\n" + i); t.b("    Viewed"); t.b("\n" + i); t.b("</label>"); return t.fl(); }, partials: { "<fileIcon0": { name: "fileIcon", partials: {}, subs: {} }, "<fileTag1": { name: "fileTag", partials: {}, subs: {} } }, subs: {} });
+defaultTemplates["generic-line"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.f("lineClass", c, p, 0))); t.b(" "); t.b(t.v(t.f("type", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("      "); t.b(t.t(t.f("lineNumber", c, p, 0))); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.f("type", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("        <div class=\""); t.b(t.v(t.f("contentClass", c, p, 0))); t.b("\">"); t.b("\n" + i); if (t.s(t.f("prefix", c, p, 1), c, p, 0, 162, 238, "{{ }}")) {
         t.rs(c, p, function (c, p, t) { t.b("            <span class=\"d2h-code-line-prefix\">"); t.b(t.t(t.f("prefix", c, p, 0))); t.b("</span>"); t.b("\n" + i); });
         c.pop();
     } if (!t.s(t.f("prefix", c, p, 1), c, p, 1, 0, 0, "")) {
@@ -47014,36 +48375,303 @@ defaultTemplates["generic-line"] = new hoganExports.Template({ code: function (c
         t.b("            <span class=\"d2h-code-line-ctn\"><br></span>");
         t.b("\n" + i);
     } t.b("        </div>"); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("</tr>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["generic-wrapper"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div class=\"d2h-wrapper "); t.b(t.v(t.f("colorScheme", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    "); t.b(t.t(t.f("content", c, p, 0))); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["icon-file-added"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-added\" height=\"16\" title=\"added\" version=\"1.1\" viewBox=\"0 0 14 16\""); t.b("\n" + i); t.b("     width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM6 9H3V7h3V4h2v3h3v2H8v3H6V9z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["icon-file-changed"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-changed\" height=\"16\" title=\"modified\" version=\"1.1\""); t.b("\n" + i); t.b("     viewBox=\"0 0 14 16\" width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM4 8c0-1.66 1.34-3 3-3s3 1.34 3 3-1.34 3-3 3-3-1.34-3-3z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["icon-file-deleted"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-deleted\" height=\"16\" title=\"removed\" version=\"1.1\""); t.b("\n" + i); t.b("     viewBox=\"0 0 14 16\" width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM11 9H3V7h8v2z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["icon-file-renamed"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-moved\" height=\"16\" title=\"renamed\" version=\"1.1\""); t.b("\n" + i); t.b("     viewBox=\"0 0 14 16\" width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M6 9H3V7h3V4l5 4-5 4V9z m8-7v12c0 0.55-0.45 1-1 1H1c-0.55 0-1-0.45-1-1V2c0-0.55 0.45-1 1-1h12c0.55 0 1 0.45 1 1z m-1 0H1v12h12V2z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["icon-file"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon\" height=\"16\" version=\"1.1\" viewBox=\"0 0 12 16\" width=\"12\">"); t.b("\n" + i); t.b("    <path d=\"M6 5H2v-1h4v1zM2 8h7v-1H2v1z m0 2h7v-1H2v1z m0 2h7v-1H2v1z m10-7.5v9.5c0 0.55-0.45 1-1 1H1c-0.55 0-1-0.45-1-1V2c0-0.55 0.45-1 1-1h7.5l3.5 3.5z m-1 0.5L8 2H1v12h10V5z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["line-by-line-file-diff"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div id=\""); t.b(t.v(t.f("fileHtmlId", c, p, 0))); t.b("\" class=\"d2h-file-wrapper\" data-lang=\""); t.b(t.v(t.d("file.language", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    <div class=\"d2h-file-header\">"); t.b("\n" + i); t.b("    "); t.b(t.t(t.f("filePath", c, p, 0))); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("    <div class=\"d2h-file-diff\">"); t.b("\n" + i); t.b("        <div class=\"d2h-code-wrapper\">"); t.b("\n" + i); t.b("            <table class=\"d2h-diff-table\">"); t.b("\n" + i); t.b("                <tbody class=\"d2h-diff-tbody\">"); t.b("\n" + i); t.b("                "); t.b(t.t(t.f("diffs", c, p, 0))); t.b("\n" + i); t.b("                </tbody>"); t.b("\n" + i); t.b("            </table>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["line-by-line-numbers"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div class=\"line-num1\">"); t.b(t.v(t.f("oldNumber", c, p, 0))); t.b("</div>"); t.b("\n" + i); t.b("<div class=\"line-num2\">"); t.b(t.v(t.f("newNumber", c, p, 0))); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["side-by-side-file-diff"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div id=\""); t.b(t.v(t.f("fileHtmlId", c, p, 0))); t.b("\" class=\"d2h-file-wrapper\" data-lang=\""); t.b(t.v(t.d("file.language", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    <div class=\"d2h-file-header\">"); t.b("\n" + i); t.b("      "); t.b(t.t(t.f("filePath", c, p, 0))); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("    <div class=\"d2h-files-diff\">"); t.b("\n" + i); t.b("        <div class=\"d2h-file-side-diff\">"); t.b("\n" + i); t.b("            <div class=\"d2h-code-wrapper\">"); t.b("\n" + i); t.b("                <table class=\"d2h-diff-table\">"); t.b("\n" + i); t.b("                    <tbody class=\"d2h-diff-tbody\">"); t.b("\n" + i); t.b("                    "); t.b(t.t(t.d("diffs.left", c, p, 0))); t.b("\n" + i); t.b("                    </tbody>"); t.b("\n" + i); t.b("                </table>"); t.b("\n" + i); t.b("            </div>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("        <div class=\"d2h-file-side-diff\">"); t.b("\n" + i); t.b("            <div class=\"d2h-code-wrapper\">"); t.b("\n" + i); t.b("                <table class=\"d2h-diff-table\">"); t.b("\n" + i); t.b("                    <tbody class=\"d2h-diff-tbody\">"); t.b("\n" + i); t.b("                    "); t.b(t.t(t.d("diffs.right", c, p, 0))); t.b("\n" + i); t.b("                    </tbody>"); t.b("\n" + i); t.b("                </table>"); t.b("\n" + i); t.b("            </div>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["tag-file-added"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-added d2h-added-tag\">ADDED</span>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["tag-file-changed"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-changed d2h-changed-tag\">CHANGED</span>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["tag-file-deleted"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-deleted d2h-deleted-tag\">DELETED</span>"); return t.fl(); }, partials: {}, subs: {} });
-defaultTemplates["tag-file-renamed"] = new hoganExports.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-moved d2h-moved-tag\">RENAMED</span>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["generic-line"] = renderFunction((c) => {
+    let o = "";
+    o += "<tr>\n    <td class=\"";
+    o += escape(find(c, "lineClass"));
+    o += " ";
+    o += escape(find(c, "type"));
+    o += "\">\n      ";
+    o += text(find(c, "lineNumber"));
+    o += "\n    </td>\n    <td class=\"";
+    o += escape(find(c, "type"));
+    o += "\">\n        <div class=\"";
+    o += escape(find(c, "contentClass"));
+    o += "\">\n";
+    if (openSection(find(c, "prefix"), c)) {
+        const items0 = sectionItems(c);
+        for (let i0 = 0; i0 < (items0 ? items0.length : 1); i0++) {
+            if (items0)
+                c.push(items0[i0]);
+            o += "            <span class=\"d2h-code-line-prefix\">";
+            o += text(find(c, "prefix"));
+            o += "</span>\n";
+            if (items0)
+                c.pop();
+        }
+        c.pop();
+    }
+    if (!isTruthy(find(c, "prefix"))) {
+        o += "            <span class=\"d2h-code-line-prefix\">&nbsp;</span>\n";
+    }
+    if (openSection(find(c, "content"), c)) {
+        const items0 = sectionItems(c);
+        for (let i0 = 0; i0 < (items0 ? items0.length : 1); i0++) {
+            if (items0)
+                c.push(items0[i0]);
+            o += "            <span class=\"d2h-code-line-ctn\">";
+            o += text(find(c, "content"));
+            o += "</span>\n";
+            if (items0)
+                c.pop();
+        }
+        c.pop();
+    }
+    if (!isTruthy(find(c, "content"))) {
+        o += "            <span class=\"d2h-code-line-ctn\"><br></span>\n";
+    }
+    o += "        </div>\n    </td>\n</tr>";
+    return o;
+});
+defaultTemplates["generic-wrapper"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div class=\"d2h-wrapper "); t.b(t.v(t.f("colorScheme", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    "); t.b(t.t(t.f("content", c, p, 0))); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["generic-wrapper"] = renderFunction((c) => {
+    let o = "";
+    o += "<div class=\"d2h-wrapper ";
+    o += escape(find(c, "colorScheme"));
+    o += "\">\n    ";
+    o += text(find(c, "content"));
+    o += "\n</div>";
+    return o;
+});
+defaultTemplates["icon-file-added"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-added\" height=\"16\" title=\"added\" version=\"1.1\" viewBox=\"0 0 14 16\""); t.b("\n" + i); t.b("     width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM6 9H3V7h3V4h2v3h3v2H8v3H6V9z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["icon-file-added"] = renderFunction(() => {
+    let o = "";
+    o += "<svg aria-hidden=\"true\" class=\"d2h-icon d2h-added\" height=\"16\" title=\"added\" version=\"1.1\" viewBox=\"0 0 14 16\"\n     width=\"14\">\n    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM6 9H3V7h3V4h2v3h3v2H8v3H6V9z\"></path>\n</svg>";
+    return o;
+});
+defaultTemplates["icon-file-changed"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-changed\" height=\"16\" title=\"modified\" version=\"1.1\""); t.b("\n" + i); t.b("     viewBox=\"0 0 14 16\" width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM4 8c0-1.66 1.34-3 3-3s3 1.34 3 3-1.34 3-3 3-3-1.34-3-3z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["icon-file-changed"] = renderFunction(() => {
+    let o = "";
+    o += "<svg aria-hidden=\"true\" class=\"d2h-icon d2h-changed\" height=\"16\" title=\"modified\" version=\"1.1\"\n     viewBox=\"0 0 14 16\" width=\"14\">\n    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM4 8c0-1.66 1.34-3 3-3s3 1.34 3 3-1.34 3-3 3-3-1.34-3-3z\"></path>\n</svg>";
+    return o;
+});
+defaultTemplates["icon-file-deleted"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-deleted\" height=\"16\" title=\"removed\" version=\"1.1\""); t.b("\n" + i); t.b("     viewBox=\"0 0 14 16\" width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM11 9H3V7h8v2z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["icon-file-deleted"] = renderFunction(() => {
+    let o = "";
+    o += "<svg aria-hidden=\"true\" class=\"d2h-icon d2h-deleted\" height=\"16\" title=\"removed\" version=\"1.1\"\n     viewBox=\"0 0 14 16\" width=\"14\">\n    <path d=\"M13 1H1C0.45 1 0 1.45 0 2v12c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1V2c0-0.55-0.45-1-1-1z m0 13H1V2h12v12zM11 9H3V7h8v2z\"></path>\n</svg>";
+    return o;
+});
+defaultTemplates["icon-file-renamed"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon d2h-moved\" height=\"16\" title=\"renamed\" version=\"1.1\""); t.b("\n" + i); t.b("     viewBox=\"0 0 14 16\" width=\"14\">"); t.b("\n" + i); t.b("    <path d=\"M6 9H3V7h3V4l5 4-5 4V9z m8-7v12c0 0.55-0.45 1-1 1H1c-0.55 0-1-0.45-1-1V2c0-0.55 0.45-1 1-1h12c0.55 0 1 0.45 1 1z m-1 0H1v12h12V2z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["icon-file-renamed"] = renderFunction(() => {
+    let o = "";
+    o += "<svg aria-hidden=\"true\" class=\"d2h-icon d2h-moved\" height=\"16\" title=\"renamed\" version=\"1.1\"\n     viewBox=\"0 0 14 16\" width=\"14\">\n    <path d=\"M6 9H3V7h3V4l5 4-5 4V9z m8-7v12c0 0.55-0.45 1-1 1H1c-0.55 0-1-0.45-1-1V2c0-0.55 0.45-1 1-1h12c0.55 0 1 0.45 1 1z m-1 0H1v12h12V2z\"></path>\n</svg>";
+    return o;
+});
+defaultTemplates["icon-file"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<svg aria-hidden=\"true\" class=\"d2h-icon\" height=\"16\" version=\"1.1\" viewBox=\"0 0 12 16\" width=\"12\">"); t.b("\n" + i); t.b("    <path d=\"M6 5H2v-1h4v1zM2 8h7v-1H2v1z m0 2h7v-1H2v1z m0 2h7v-1H2v1z m10-7.5v9.5c0 0.55-0.45 1-1 1H1c-0.55 0-1-0.45-1-1V2c0-0.55 0.45-1 1-1h7.5l3.5 3.5z m-1 0.5L8 2H1v12h10V5z\"></path>"); t.b("\n" + i); t.b("</svg>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["icon-file"] = renderFunction(() => {
+    let o = "";
+    o += "<svg aria-hidden=\"true\" class=\"d2h-icon\" height=\"16\" version=\"1.1\" viewBox=\"0 0 12 16\" width=\"12\">\n    <path d=\"M6 5H2v-1h4v1zM2 8h7v-1H2v1z m0 2h7v-1H2v1z m0 2h7v-1H2v1z m10-7.5v9.5c0 0.55-0.45 1-1 1H1c-0.55 0-1-0.45-1-1V2c0-0.55 0.45-1 1-1h7.5l3.5 3.5z m-1 0.5L8 2H1v12h10V5z\"></path>\n</svg>";
+    return o;
+});
+defaultTemplates["line-by-line-file-diff"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div id=\""); t.b(t.v(t.f("fileHtmlId", c, p, 0))); t.b("\" class=\"d2h-file-wrapper\" data-lang=\""); t.b(t.v(t.d("file.language", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    <div class=\"d2h-file-header\">"); t.b("\n" + i); t.b("    "); t.b(t.t(t.f("filePath", c, p, 0))); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("    <div class=\"d2h-file-diff"); if (t.s(t.f("wrapLines", c, p, 1), c, p, 0, 188, 203, "{{ }}")) {
+        t.rs(c, p, function (c, p, t) { t.b(" d2h-wrap-lines"); });
+        c.pop();
+    } t.b("\">"); t.b("\n" + i); t.b("        <div class=\"d2h-code-wrapper\">"); t.b("\n" + i); t.b("            <table class=\"d2h-diff-table\">"); t.b("\n" + i); t.b("                <tbody class=\"d2h-diff-tbody\">"); t.b("\n" + i); t.b("                "); t.b(t.t(t.f("diffs", c, p, 0))); t.b("\n" + i); t.b("                </tbody>"); t.b("\n" + i); t.b("            </table>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["line-by-line-file-diff"] = renderFunction((c) => {
+    let o = "";
+    o += "<div id=\"";
+    o += escape(find(c, "fileHtmlId"));
+    o += "\" class=\"d2h-file-wrapper\" data-lang=\"";
+    o += escape(findDotted(c, ["file", "language"]));
+    o += "\">\n    <div class=\"d2h-file-header\">\n    ";
+    o += text(find(c, "filePath"));
+    o += "\n    </div>\n    <div class=\"d2h-file-diff";
+    if (openSection(find(c, "wrapLines"), c)) {
+        const items0 = sectionItems(c);
+        for (let i0 = 0; i0 < (items0 ? items0.length : 1); i0++) {
+            if (items0)
+                c.push(items0[i0]);
+            o += " d2h-wrap-lines";
+            if (items0)
+                c.pop();
+        }
+        c.pop();
+    }
+    o += "\">\n        <div class=\"d2h-code-wrapper\">\n            <table class=\"d2h-diff-table\">\n                <tbody class=\"d2h-diff-tbody\">\n                ";
+    o += text(find(c, "diffs"));
+    o += "\n                </tbody>\n            </table>\n        </div>\n    </div>\n</div>";
+    return o;
+});
+defaultTemplates["line-by-line-numbers"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div class=\"line-num1\">"); t.b(t.v(t.f("oldNumber", c, p, 0))); t.b("</div>"); t.b("\n" + i); t.b("<div class=\"line-num2\">"); t.b(t.v(t.f("newNumber", c, p, 0))); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["line-by-line-numbers"] = renderFunction((c) => {
+    let o = "";
+    o += "<div class=\"line-num1\">";
+    o += escape(find(c, "oldNumber"));
+    o += "</div>\n<div class=\"line-num2\">";
+    o += escape(find(c, "newNumber"));
+    o += "</div>";
+    return o;
+});
+defaultTemplates["side-by-side-file-diff"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div id=\""); t.b(t.v(t.f("fileHtmlId", c, p, 0))); t.b("\" class=\"d2h-file-wrapper\" data-lang=\""); t.b(t.v(t.d("file.language", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    <div class=\"d2h-file-header\">"); t.b("\n" + i); t.b("      "); t.b(t.t(t.f("filePath", c, p, 0))); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("    <div class=\"d2h-files-diff\">"); t.b("\n" + i); t.b("        <div class=\"d2h-file-side-diff\">"); t.b("\n" + i); t.b("            <div class=\"d2h-code-wrapper\">"); t.b("\n" + i); t.b("                <table class=\"d2h-diff-table\">"); t.b("\n" + i); t.b("                    <tbody class=\"d2h-diff-tbody\">"); t.b("\n" + i); t.b("                    "); t.b(t.t(t.d("diffs.left", c, p, 0))); t.b("\n" + i); t.b("                    </tbody>"); t.b("\n" + i); t.b("                </table>"); t.b("\n" + i); t.b("            </div>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("        <div class=\"d2h-file-side-diff\">"); t.b("\n" + i); t.b("            <div class=\"d2h-code-wrapper\">"); t.b("\n" + i); t.b("                <table class=\"d2h-diff-table\">"); t.b("\n" + i); t.b("                    <tbody class=\"d2h-diff-tbody\">"); t.b("\n" + i); t.b("                    "); t.b(t.t(t.d("diffs.right", c, p, 0))); t.b("\n" + i); t.b("                    </tbody>"); t.b("\n" + i); t.b("                </table>"); t.b("\n" + i); t.b("            </div>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["side-by-side-file-diff"] = renderFunction((c) => {
+    let o = "";
+    o += "<div id=\"";
+    o += escape(find(c, "fileHtmlId"));
+    o += "\" class=\"d2h-file-wrapper\" data-lang=\"";
+    o += escape(findDotted(c, ["file", "language"]));
+    o += "\">\n    <div class=\"d2h-file-header\">\n      ";
+    o += text(find(c, "filePath"));
+    o += "\n    </div>\n    <div class=\"d2h-files-diff\">\n        <div class=\"d2h-file-side-diff\">\n            <div class=\"d2h-code-wrapper\">\n                <table class=\"d2h-diff-table\">\n                    <tbody class=\"d2h-diff-tbody\">\n                    ";
+    o += text(findDotted(c, ["diffs", "left"]));
+    o += "\n                    </tbody>\n                </table>\n            </div>\n        </div>\n        <div class=\"d2h-file-side-diff\">\n            <div class=\"d2h-code-wrapper\">\n                <table class=\"d2h-diff-table\">\n                    <tbody class=\"d2h-diff-tbody\">\n                    ";
+    o += text(findDotted(c, ["diffs", "right"]));
+    o += "\n                    </tbody>\n                </table>\n            </div>\n        </div>\n    </div>\n</div>";
+    return o;
+});
+defaultTemplates["side-by-side-wrapped-file-diff"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<div id=\""); t.b(t.v(t.f("fileHtmlId", c, p, 0))); t.b("\" class=\"d2h-file-wrapper\" data-lang=\""); t.b(t.v(t.d("file.language", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("    <div class=\"d2h-file-header\">"); t.b("\n" + i); t.b("      "); t.b(t.t(t.f("filePath", c, p, 0))); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("    <div class=\"d2h-files-diff d2h-wrap-lines\">"); t.b("\n" + i); t.b("        <div class=\"d2h-code-wrapper\">"); t.b("\n" + i); t.b("            <table class=\"d2h-diff-table\">"); t.b("\n" + i); t.b("                <colgroup><col><col><col><col></colgroup>"); t.b("\n" + i); t.b("                <tbody class=\"d2h-diff-tbody\">"); t.b("\n" + i); t.b("                "); t.b(t.t(t.d("diffs.left", c, p, 0))); t.b("\n" + i); t.b("                </tbody>"); t.b("\n" + i); t.b("            </table>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </div>"); t.b("\n" + i); t.b("</div>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["side-by-side-wrapped-file-diff"] = renderFunction((c) => {
+    let o = "";
+    o += "<div id=\"";
+    o += escape(find(c, "fileHtmlId"));
+    o += "\" class=\"d2h-file-wrapper\" data-lang=\"";
+    o += escape(findDotted(c, ["file", "language"]));
+    o += "\">\n    <div class=\"d2h-file-header\">\n      ";
+    o += text(find(c, "filePath"));
+    o += "\n    </div>\n    <div class=\"d2h-files-diff d2h-wrap-lines\">\n        <div class=\"d2h-code-wrapper\">\n            <table class=\"d2h-diff-table\">\n                <colgroup><col><col><col><col></colgroup>\n                <tbody class=\"d2h-diff-tbody\">\n                ";
+    o += text(findDotted(c, ["diffs", "left"]));
+    o += "\n                </tbody>\n            </table>\n        </div>\n    </div>\n</div>";
+    return o;
+});
+defaultTemplates["side-by-side-wrapped-info"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); t.b("    <td colspan=\"4\" class=\"d2h-info\">"); t.b("\n" + i); t.b("        <div class=\"d2h-code-side-line\">"); if (t.s(t.f("content", c, p, 1), c, p, 0, 95, 108, "{{ }}")) {
+        t.rs(c, p, function (c, p, t) { t.b(t.t(t.f("content", c, p, 0))); });
+        c.pop();
+    } if (!t.s(t.f("content", c, p, 1), c, p, 1, 0, 0, "")) {
+        t.b("&nbsp;");
+    } t.b("</div>"); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("</tr>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["side-by-side-wrapped-info"] = renderFunction((c) => {
+    let o = "";
+    o += "<tr>\n    <td colspan=\"4\" class=\"d2h-info\">\n        <div class=\"d2h-code-side-line\">";
+    if (openSection(find(c, "content"), c)) {
+        const items0 = sectionItems(c);
+        for (let i0 = 0; i0 < (items0 ? items0.length : 1); i0++) {
+            if (items0)
+                c.push(items0[i0]);
+            o += text(find(c, "content"));
+            if (items0)
+                c.pop();
+        }
+        c.pop();
+    }
+    if (!isTruthy(find(c, "content"))) {
+        o += "&nbsp;";
+    }
+    o += "</div>\n    </td>\n</tr>";
+    return o;
+});
+defaultTemplates["side-by-side-wrapped-line"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<tr>"); t.b("\n" + i); if (t.s(t.f("sides", c, p, 1), c, p, 0, 19, 421, "{{ }}")) {
+        t.rs(c, p, function (c, p, t) { t.b("    <td class=\""); t.b(t.v(t.f("lineClass", c, p, 0))); t.b(" "); t.b(t.v(t.f("type", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("      "); t.b(t.t(t.f("lineNumber", c, p, 0))); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); t.b("    <td class=\""); t.b(t.v(t.f("type", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("        <div class=\""); t.b(t.v(t.f("contentClass", c, p, 0))); t.b("\">"); t.b("\n" + i); t.b("            <span class=\"d2h-code-line-prefix\">"); if (t.s(t.f("prefix", c, p, 1), c, p, 0, 216, 228, "{{ }}")) {
+            t.rs(c, p, function (c, p, t) { t.b(t.t(t.f("prefix", c, p, 0))); });
+            c.pop();
+        } if (!t.s(t.f("prefix", c, p, 1), c, p, 1, 0, 0, "")) {
+            t.b("&nbsp;");
+        } t.b("</span>"); t.b("\n" + i); t.b("            <span class=\"d2h-code-line-ctn\">"); if (t.s(t.f("content", c, p, 1), c, p, 0, 331, 344, "{{ }}")) {
+            t.rs(c, p, function (c, p, t) { t.b(t.t(t.f("content", c, p, 0))); });
+            c.pop();
+        } if (!t.s(t.f("content", c, p, 1), c, p, 1, 0, 0, "")) {
+            t.b("<br>");
+        } t.b("</span>"); t.b("\n" + i); t.b("        </div>"); t.b("\n" + i); t.b("    </td>"); t.b("\n" + i); });
+        c.pop();
+    } t.b("</tr>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["side-by-side-wrapped-line"] = renderFunction((c) => {
+    let o = "";
+    o += "<tr>\n";
+    if (openSection(find(c, "sides"), c)) {
+        const items0 = sectionItems(c);
+        for (let i0 = 0; i0 < (items0 ? items0.length : 1); i0++) {
+            if (items0)
+                c.push(items0[i0]);
+            o += "    <td class=\"";
+            o += escape(find(c, "lineClass"));
+            o += " ";
+            o += escape(find(c, "type"));
+            o += "\">\n      ";
+            o += text(find(c, "lineNumber"));
+            o += "\n    </td>\n    <td class=\"";
+            o += escape(find(c, "type"));
+            o += "\">\n        <div class=\"";
+            o += escape(find(c, "contentClass"));
+            o += "\">\n            <span class=\"d2h-code-line-prefix\">";
+            if (openSection(find(c, "prefix"), c)) {
+                const items1 = sectionItems(c);
+                for (let i1 = 0; i1 < (items1 ? items1.length : 1); i1++) {
+                    if (items1)
+                        c.push(items1[i1]);
+                    o += text(find(c, "prefix"));
+                    if (items1)
+                        c.pop();
+                }
+                c.pop();
+            }
+            if (!isTruthy(find(c, "prefix"))) {
+                o += "&nbsp;";
+            }
+            o += "</span>\n            <span class=\"d2h-code-line-ctn\">";
+            if (openSection(find(c, "content"), c)) {
+                const items1 = sectionItems(c);
+                for (let i1 = 0; i1 < (items1 ? items1.length : 1); i1++) {
+                    if (items1)
+                        c.push(items1[i1]);
+                    o += text(find(c, "content"));
+                    if (items1)
+                        c.pop();
+                }
+                c.pop();
+            }
+            if (!isTruthy(find(c, "content"))) {
+                o += "<br>";
+            }
+            o += "</span>\n        </div>\n    </td>\n";
+            if (items0)
+                c.pop();
+        }
+        c.pop();
+    }
+    o += "</tr>";
+    return o;
+});
+defaultTemplates["tag-file-added"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-added d2h-added-tag\">ADDED</span>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["tag-file-added"] = renderFunction(() => {
+    let o = "";
+    o += "<span class=\"d2h-tag d2h-added d2h-added-tag\">ADDED</span>";
+    return o;
+});
+defaultTemplates["tag-file-changed"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-changed d2h-changed-tag\">CHANGED</span>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["tag-file-changed"] = renderFunction(() => {
+    let o = "";
+    o += "<span class=\"d2h-tag d2h-changed d2h-changed-tag\">CHANGED</span>";
+    return o;
+});
+defaultTemplates["tag-file-deleted"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-deleted d2h-deleted-tag\">DELETED</span>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["tag-file-deleted"] = renderFunction(() => {
+    let o = "";
+    o += "<span class=\"d2h-tag d2h-deleted d2h-deleted-tag\">DELETED</span>";
+    return o;
+});
+defaultTemplates["tag-file-renamed"] = new Hogan.Template({ code: function (c, p, i) { var t = this; t.b(i = i || ""); t.b("<span class=\"d2h-tag d2h-moved d2h-moved-tag\">RENAMED</span>"); return t.fl(); }, partials: {}, subs: {} });
+renderFunctions["tag-file-renamed"] = renderFunction(() => {
+    let o = "";
+    o += "<span class=\"d2h-tag d2h-moved d2h-moved-tag\">RENAMED</span>";
+    return o;
+});
 
 class HoganJsUtils {
     constructor({ compiledTemplates = {}, rawTemplates = {} }) {
         const compiledRawTemplates = Object.entries(rawTemplates).reduce((previousTemplates, [name, templateString]) => {
-            const compiledTemplate = hoganExports.compile(templateString, { asString: false });
+            const compiledTemplate = Hogan.compile(templateString, { asString: false });
             return Object.assign(Object.assign({}, previousTemplates), { [name]: compiledTemplate });
         }, {});
         this.preCompiledTemplates = Object.assign(Object.assign(Object.assign({}, defaultTemplates), compiledTemplates), compiledRawTemplates);
     }
     static compile(templateString) {
-        return hoganExports.compile(templateString, { asString: false });
+        return Hogan.compile(templateString, { asString: false });
     }
     render(namespace, view, params, partials, indent) {
+        var _a;
         const templateKey = this.templateKey(namespace, view);
         try {
             const template = this.preCompiledTemplates[templateKey];
-            return template.render(params, partials, indent);
+            const renderFunction = template === defaultTemplates[templateKey] && !indent ? renderFunctions[templateKey] : undefined;
+            return (_a = renderFunction === null || renderFunction === void 0 ? void 0 : renderFunction(params)) !== null && _a !== void 0 ? _a : template.render(params, partials, indent);
         }
         catch (_e) {
             throw new Error(`Could not find template to render '${templateKey}'`);
