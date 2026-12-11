@@ -1,8 +1,6 @@
 import * as github from '@actions/github'
 import { DiffResult } from './types.js'
 import { OctokitHelper } from './octokitHelper.js'
-import { DefaultArtifactClient } from '@actions/artifact'
-import { findFiles } from './glob.js'
 import path from 'path'
 import * as Diff2html from 'diff2html'
 import fs from 'fs'
@@ -313,16 +311,4 @@ export async function reportToLabel(
       await octokitHelper.removeLabel(github.context.issue.number, labelName)
     }
   }
-}
-
-export async function reportToArtifact(resultDir: string) {
-  const files = await findFiles('**/*.txt', resultDir)
-  files.push(path.join(resultDir, REPORT_HTML_FILENAME))
-
-  const artifactClient = new DefaultArtifactClient()
-  await artifactClient.uploadArtifact(
-    'gradle-dependency-diff-action-result',
-    files,
-    resultDir
-  )
 }

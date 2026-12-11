@@ -49,9 +49,12 @@ whole flow:
    matching each head report file to the same relative path in the base clone.
 1. Report results (`reporter.ts`): GitHub Checks (split into multiple checks
    when over the 65,535-char limit, truncated per project if a single diff
-   exceeds it), optional PR comment / PR body update / label / HTML report
-   artifact (diff2html). A `custom-endpoint-url` input can replace Checks with a
-   POST to an external server (experimental).
+   exceeds it), optional PR comment / PR body update / label. The full report
+   (diff2html `result.html` plus per-project text files) is written to the
+   result dir and exposed via the `has-diff` / `result-dir` outputs; the action
+   does not upload artifacts itself (users add `actions/upload-artifact`), so it
+   has no dependency on the Artifacts backend. A `custom-endpoint-url` input can
+   replace Checks with a POST to an external server (experimental).
 
 `octokitHelper.ts` wraps all Octokit calls into a thin interface — tests mock
 this layer rather than Octokit itself. Shared types and constants live in

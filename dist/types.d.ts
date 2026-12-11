@@ -8,7 +8,6 @@ export interface Inputs {
     updatePrBody: boolean;
     assignLabel: boolean;
     labelName: string;
-    uploadArtifact: boolean;
     customEndpointUrl: string;
     customEndpointHeaders: string[];
 }

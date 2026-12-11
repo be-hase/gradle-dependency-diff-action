@@ -1,31 +1,20 @@
 import { jest } from '@jest/globals'
 import * as github from '@actions/github'
 import fs from 'fs'
-import type { findFiles as FindFiles } from '../src/glob.js'
-import type { DefaultArtifactClient } from '@actions/artifact'
 import { DiffResult } from '../src/types.js'
 import type { OctokitHelper } from '../src/octokitHelper.js'
 
 const actualDiff2html = await import('diff2html')
 const html = jest.fn(actualDiff2html.html)
-const findFiles = jest.fn<typeof FindFiles>()
-const uploadArtifact = jest.fn<DefaultArtifactClient['uploadArtifact']>()
 
 jest.unstable_mockModule('diff2html', () => ({
   ...actualDiff2html,
   html
 }))
-jest.unstable_mockModule('../src/glob.js', () => ({
-  findFiles
-}))
-jest.unstable_mockModule('@actions/artifact', () => ({
-  DefaultArtifactClient: jest.fn(() => ({ uploadArtifact }))
-}))
 
 const {
   generateHtmlReport,
   getChecksOutput,
-  reportToArtifact,
   reportToChecks,
   reportToCustomEndpoint,
   reportToLabel,
@@ -546,29 +535,6 @@ hogehoge
       await reportToPrBody(octokitHelper, ['url'], [])
 
       expect(octokitHelper.updatePullRequest).toHaveBeenCalledTimes(0)
-    })
-  })
-
-  describe('reportToArtifact', () => {
-    it('uploads txt reports and the html report', async () => {
-      findFiles.mockResolvedValueOnce([
-        '/temp/result/a/runtimeClasspath.txt',
-        '/temp/result/b/runtimeClasspath.txt'
-      ])
-      uploadArtifact.mockResolvedValueOnce({})
-
-      await reportToArtifact('/temp/result')
-
-      expect(findFiles).toHaveBeenCalledWith('**/*.txt', '/temp/result')
-      expect(uploadArtifact).toHaveBeenCalledWith(
-        'gradle-dependency-diff-action-result',
-        [
-          '/temp/result/a/runtimeClasspath.txt',
-          '/temp/result/b/runtimeClasspath.txt',
-          '/temp/result/result.html'
-        ],
-        '/temp/result'
-      )
     })
   })
 
