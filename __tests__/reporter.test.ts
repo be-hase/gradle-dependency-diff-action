@@ -1,22 +1,22 @@
 import { jest } from '@jest/globals'
 import * as github from '@actions/github'
 import fs from 'fs'
-import type * as glob from '@actions/glob'
+import type { findFiles as FindFiles } from '../src/glob.js'
 import type { DefaultArtifactClient } from '@actions/artifact'
 import { DiffResult } from '../src/types.js'
 import type { OctokitHelper } from '../src/octokitHelper.js'
 
 const actualDiff2html = await import('diff2html')
 const html = jest.fn(actualDiff2html.html)
-const globCreate = jest.fn<typeof glob.create>()
+const findFiles = jest.fn<typeof FindFiles>()
 const uploadArtifact = jest.fn<DefaultArtifactClient['uploadArtifact']>()
 
 jest.unstable_mockModule('diff2html', () => ({
   ...actualDiff2html,
   html
 }))
-jest.unstable_mockModule('@actions/glob', () => ({
-  create: globCreate
+jest.unstable_mockModule('../src/glob.js', () => ({
+  findFiles
 }))
 jest.unstable_mockModule('@actions/artifact', () => ({
   DefaultArtifactClient: jest.fn(() => ({ uploadArtifact }))
@@ -551,19 +551,15 @@ hogehoge
 
   describe('reportToArtifact', () => {
     it('uploads txt reports and the html report', async () => {
-      const globber = {
-        glob: () =>
-          Promise.resolve([
-            '/temp/result/a/runtimeClasspath.txt',
-            '/temp/result/b/runtimeClasspath.txt'
-          ])
-      }
-      globCreate.mockResolvedValueOnce(globber as glob.Globber)
+      findFiles.mockResolvedValueOnce([
+        '/temp/result/a/runtimeClasspath.txt',
+        '/temp/result/b/runtimeClasspath.txt'
+      ])
       uploadArtifact.mockResolvedValueOnce({})
 
       await reportToArtifact('/temp/result')
 
-      expect(globCreate).toHaveBeenCalledWith('/temp/result/**/*.txt')
+      expect(findFiles).toHaveBeenCalledWith('**/*.txt', '/temp/result')
       expect(uploadArtifact).toHaveBeenCalledWith(
         'gradle-dependency-diff-action-result',
         [

@@ -2,7 +2,7 @@ import * as github from '@actions/github'
 import { DiffResult } from './types.js'
 import { OctokitHelper } from './octokitHelper.js'
 import { DefaultArtifactClient } from '@actions/artifact'
-import * as glob from '@actions/glob'
+import { findFiles } from './glob.js'
 import path from 'path'
 import * as Diff2html from 'diff2html'
 import fs from 'fs'
@@ -316,8 +316,7 @@ export async function reportToLabel(
 }
 
 export async function reportToArtifact(resultDir: string) {
-  const globber = await glob.create(path.join(resultDir, '**', '*.txt'))
-  const files = await globber.glob()
+  const files = await findFiles('**/*.txt', resultDir)
   files.push(path.join(resultDir, REPORT_HTML_FILENAME))
 
   const artifactClient = new DefaultArtifactClient()

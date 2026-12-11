@@ -1,17 +1,17 @@
 import path from 'path'
 import { jest } from '@jest/globals'
 import fs from 'fs'
-import type * as glob from '@actions/glob'
+import type { findFiles as FindFiles } from '../src/glob.js'
 import type * as exec from '@actions/exec'
 import type * as io from '@actions/io'
 import { TempDirs } from '../src/types.js'
 
-const globCreate = jest.fn<typeof glob.create>()
+const findFiles = jest.fn<typeof FindFiles>()
 const getExecOutput = jest.fn<typeof exec.getExecOutput>()
 const mkdirP = jest.fn<typeof io.mkdirP>()
 
-jest.unstable_mockModule('@actions/glob', () => ({
-  create: globCreate
+jest.unstable_mockModule('../src/glob.js', () => ({
+  findFiles
 }))
 jest.unstable_mockModule('@actions/exec', () => ({
   getExecOutput
@@ -103,15 +103,11 @@ describe('diff.ts', () => {
         result: '/temp/result'
       }
 
-      const globber = {
-        glob: () =>
-          Promise.resolve([
-            '/temp/work/hoge/build/reports/project/dependencies.txt',
-            '/temp/work/bar/build/reports/project/dependencies.txt',
-            '/temp/work/fuga/build/reports/project/dependencies.txt'
-          ])
-      }
-      globCreate.mockResolvedValueOnce(globber as glob.Globber)
+      findFiles.mockResolvedValueOnce([
+        '/temp/work/hoge/build/reports/project/dependencies.txt',
+        '/temp/work/bar/build/reports/project/dependencies.txt',
+        '/temp/work/fuga/build/reports/project/dependencies.txt'
+      ])
       existsSync.mockReturnValueOnce(true)
       existsSync.mockReturnValueOnce(true)
       existsSync.mockReturnValueOnce(false)
@@ -130,7 +126,7 @@ describe('diff.ts', () => {
         tempDirs
       )
 
-      expect(globCreate).toHaveBeenCalledWith(
+      expect(findFiles).toHaveBeenCalledWith(
         '**/build/reports/project/dependencies.txt'
       )
       expect(result).toEqual([
@@ -154,10 +150,7 @@ describe('diff.ts', () => {
         result: '/temp/result'
       }
 
-      const globber = {
-        glob: () => Promise.resolve([] as string[])
-      }
-      globCreate.mockResolvedValueOnce(globber as glob.Globber)
+      findFiles.mockResolvedValueOnce([])
 
       const result = await calculateDiffResults(
         jarPath,
@@ -165,7 +158,7 @@ describe('diff.ts', () => {
         tempDirs
       )
 
-      expect(globCreate).toHaveBeenCalledWith(
+      expect(findFiles).toHaveBeenCalledWith(
         '**/build/reports/project/dependencies.txt'
       )
       expect(result).toEqual([])
