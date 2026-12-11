@@ -2,9 +2,9 @@ import path from 'path'
 import fs from 'fs'
 import { DiffResult, TempDirs } from './types.js'
 import * as exec from '@actions/exec'
-import * as glob from '@actions/glob'
 import * as io from '@actions/io'
 import { removePrefix } from './utils.js'
+import { findFiles } from './glob.js'
 
 export async function downloadJar(
   version: string,
@@ -30,10 +30,9 @@ export async function calculateDiffResults(
   tempDirs: TempDirs
 ): Promise<DiffResult[]> {
   const results: DiffResult[] = []
-  const globber = await glob.create(
-    path.join('**', 'build', 'reports', 'project', 'dependencies.txt')
-  )
-  for (const filePath of await globber.glob()) {
+  for (const filePath of await findFiles(
+    '**/build/reports/project/dependencies.txt'
+  )) {
     const oldFilePath = path.join(
       tempDirs.baseRepo,
       removePrefix(filePath, process.env.GITHUB_WORKSPACE + path.sep)
