@@ -35283,7 +35283,9 @@ const RESULT_DIR_NAME = 'result';
 const quotedAtStart = /^"(?:[^"\\]|\\.)*"/;
 const wholeQuoted = /^"(?:[^"\\]|\\.)*"$/;
 const lineTerminator = /[\n\r\u2028\u2029]/;
-function isUnquotedName(text, from, to, { prefixed }) {
+function isUnquotedName(text, from, to, { prefixed, devNull }) {
+    if (devNull && to - from === 9 && text.startsWith('/dev/null', from))
+        return true;
     if (!prefixed)
         return to > from;
     return to - from > 2 && 'abciow'.includes(text[from]) && text[from + 1] === '/';
@@ -35328,9 +35330,64 @@ function binaryFilesNames(line) {
         ? line.slice(start.length, line.length - end.length)
         : null;
 }
+const binarySeparator = ' and ';
+const devNull = '/dev/null';
+const gitPrefixLength = 2;
 function splitBinaryFiles(line, prefixed) {
     const names = binaryFilesNames(line);
-    return names === null ? null : splitNames(names, ' and ', { prefixed });
+    return names === null ? null : splitNames(names, binarySeparator, { prefixed });
+}
+function isGitPrefix(text, at) {
+    return 'abciow'.includes(text[at]) && text[at + 1] === '/';
+}
+function stripGitPrefix(name) {
+    return name.length > gitPrefixLength && isGitPrefix(name, 0) ? name.slice(gitPrefixLength) : name;
+}
+function hasPrefix(text, at, prefix) {
+    return prefix ? text.startsWith(prefix, at) : isGitPrefix(text, at);
+}
+function splitConfiguredPrefixes(names, { srcPrefix, dstPrefix }) {
+    if (!srcPrefix && !dstPrefix)
+        return null;
+    const srcLength = srcPrefix ? srcPrefix.length : gitPrefixLength;
+    const dstLength = dstPrefix ? dstPrefix.length : gitPrefixLength;
+    const pathLength = (names.length - binarySeparator.length - srcLength - dstLength) / 2;
+    if (!Number.isInteger(pathLength) || pathLength <= 0)
+        return null;
+    const separatorAt = srcLength + pathLength;
+    const dstAt = separatorAt + binarySeparator.length;
+    if (!hasPrefix(names, 0, srcPrefix) || !names.startsWith(binarySeparator, separatorAt))
+        return null;
+    if (!hasPrefix(names, dstAt, dstPrefix))
+        return null;
+    if (names.slice(srcLength, separatorAt) !== names.slice(dstAt + dstLength))
+        return null;
+    return [names.slice(0, separatorAt), names.slice(dstAt)];
+}
+function splitSamePath(names) {
+    const middle = (names.length - binarySeparator.length) / 2;
+    if (!Number.isInteger(middle) || !names.startsWith(binarySeparator, middle))
+        return null;
+    const [oldName, newName] = [names.slice(0, middle), names.slice(middle + binarySeparator.length)];
+    return stripGitPrefix(oldName) === stripGitPrefix(newName) ? [oldName, newName] : null;
+}
+function splitGitBinaryNames(names, prefixes) {
+    var _a;
+    if (names.startsWith(devNull + binarySeparator)) {
+        return [devNull, names.slice(devNull.length + binarySeparator.length)];
+    }
+    if (names.endsWith(binarySeparator + devNull)) {
+        return [names.slice(0, -(binarySeparator.length + devNull.length)), devNull];
+    }
+    return (_a = splitConfiguredPrefixes(names, prefixes)) !== null && _a !== void 0 ? _a : splitSamePath(names);
+}
+function splitGitBinaryFiles(line, prefixes) {
+    var _a;
+    const names = binaryFilesNames(line);
+    if (names === null)
+        return null;
+    const gitNames = names.includes('"') ? null : splitGitBinaryNames(names, prefixes);
+    return ((_a = gitNames !== null && gitNames !== void 0 ? gitNames : splitNames(names, binarySeparator, { prefixed: true, devNull: true })) !== null && _a !== void 0 ? _a : splitNames(names, binarySeparator, { prefixed: false, devNull: true }));
 }
 function zFunction(text) {
     const z = new Array(text.length).fill(0);
@@ -35414,7 +35471,7 @@ function getExtension(filename, language) {
 function startsWithAny(str, prefixes) {
     return prefixes.reduce((startsWith, prefix) => startsWith || str.startsWith(prefix), false);
 }
-const isGitFileHeader = (line) => line.startsWith('diff --git') || line.startsWith('diff --combined');
+const isGitFileHeader = (line) => line.startsWith('diff --git') || line.startsWith('diff --combined') || line.startsWith('diff --cc');
 const formatPatchEnvelope = /^From (?:[0-9a-f]{40}|[0-9a-f]{64}) Mon Sep 17 00:00:00 2001$/;
 const carriageReturn = 13;
 function splitDiffLines(diffInput) {
@@ -35542,6 +35599,7 @@ function parse(diffInput, config = {}) {
     const dissimilarityIndex = /^dissimilarity index (\d+)%/;
     const index = /^index ([\da-z]+)\.\.([\da-z]+)\s*(\d{6})?/;
     const binaryDiff = /^GIT binary patch/;
+    const combinedDiffStart = /^diff --(?:cc|combined) (.+)/;
     const combinedIndex = /^index ([\da-z]+),([\da-z]+)\.\.([\da-z]+)/;
     const combinedMode = /^mode (\d{6}),(\d{6})\.\.(\d{6})/;
     const combinedNewFile = /^new file mode (\d{6})/;
@@ -35710,6 +35768,9 @@ function parse(diffInput, config = {}) {
                 possibleOldName = getFilename(values[0], config.srcPrefix);
                 possibleNewName = getFilename(values[1], config.dstPrefix);
             }
+            else if ((values = combinedDiffStart.exec(line))) {
+                possibleOldName = possibleNewName = unquoteFilename(values[1]);
+            }
             if (currentFile === null) {
                 throw new Error('Where is my file !!!');
             }
@@ -35780,7 +35841,12 @@ function parse(diffInput, config = {}) {
         }
         if (currentFile &&
             (line.startsWith(hunkHeaderPrefix) ||
-                (currentFile.isGitDiff && currentFile.oldName && currentFile.newName && !currentBlock))) {
+                (currentFile.isGitDiff &&
+                    currentFile.oldName &&
+                    currentFile.newName &&
+                    !currentBlock &&
+                    !currentFile.isRename &&
+                    !currentFile.isCopy))) {
             startBlock(line);
             return;
         }
@@ -35829,10 +35895,16 @@ function parse(diffInput, config = {}) {
             }
             currentFile.isRename = true;
         }
-        else if ((values = splitBinaryFiles(line, false))) {
+        else if ((values = splitGitBinaryFiles(line, config))) {
             currentFile.isBinary = true;
-            currentFile.oldName = getFilename(values[0], config.srcPrefix);
-            currentFile.newName = getFilename(values[1], config.dstPrefix);
+            if (!((currentFile.isRename || currentFile.isCopy) && currentFile.oldName && currentFile.newName)) {
+                currentFile.oldName = getFilename(values[0], config.srcPrefix);
+                currentFile.newName = getFilename(values[1], config.dstPrefix);
+            }
+            startBlock('Binary file');
+        }
+        else if (line === 'Binary files differ') {
+            currentFile.isBinary = true;
             startBlock('Binary file');
         }
         else if (binaryDiff.test(line)) {
@@ -35852,12 +35924,12 @@ function parse(diffInput, config = {}) {
                 currentFile.mode = values[3];
         }
         else if ((values = combinedIndex.exec(line))) {
-            currentFile.checksumBefore = [values[2], values[3]];
-            currentFile.checksumAfter = values[1];
+            currentFile.checksumBefore = [values[1], values[2]];
+            currentFile.checksumAfter = values[3];
         }
         else if ((values = combinedMode.exec(line))) {
-            currentFile.oldMode = [values[2], values[3]];
-            currentFile.newMode = values[1];
+            currentFile.oldMode = [values[1], values[2]];
+            currentFile.newMode = values[3];
         }
         else if ((values = combinedNewFile.exec(line))) {
             currentFile.newFileMode = values[1];
